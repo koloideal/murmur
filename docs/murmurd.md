@@ -80,3 +80,21 @@ and LAN-only families don't work at all.
 VPN note: a VPN on the **phone** (not the laptop) breaks phone→laptop
 LAN reachability on stock Android — exclude murmur in the VPN app's
 per-app settings, or use the relay path.
+
+## Building from source & updating
+
+`cargo build --release` in `laptop/` (workspace builds all three binaries),
+`./gradlew assembleDebug` in `mobile/` for the apk — though nothing in the
+system requires self-builds: the installers pull release binaries.
+
+There is no self-updater on purpose — updating is re-running the same
+installer; config, keys and family membership live outside the binary
+paths and survive. When a protocol generation bumps, `murmurctl status`
+and the phone's status card both say "proto mismatch — upgrade the peer"
+instead of leaving you guessing at a silent offline.
+
+## Non-interactive install
+
+`install-client.sh` accepts flags for unattended setups (server URL,
+bootstrap code, family kind) — they're documented in the script header.
+Interactive by default; fully scriptable when needed.

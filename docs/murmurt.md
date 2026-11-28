@@ -1,8 +1,8 @@
 # murmurt — the island, as a relocatable binary
 
 The waybar island ships inside `murmurt`, a single self-contained Rust
-binary — scripts, OFL fonts (Unbounded, Onest, JetBrainsMono Nerd Font),
-the tag image and config snippets are embedded at compile time.
+binary — scripts, OFL fonts (Unbounded, Onest), the
+tag image and config snippets are embedded at compile time.
 
 ```
 murmurt install       scripts, fonts, dbus service, config merges
