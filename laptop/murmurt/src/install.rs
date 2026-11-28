@@ -50,6 +50,16 @@ fn write_file(path: &Path, data: &[u8], exec: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    // Rewriting identical bytes would only bump mtime — and font mtimes
+    // are a signal for "the running waybar predates this font", which
+    // decides between SIGUSR2 and a full waybar restart.
+    if fs::read(path).ok().as_deref() == Some(data) {
+        if exec {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        println!("  unchanged {}", path.display());
+        return Ok(());
+    }
     fs::write(path, data).with_context(|| format!("writing {}", path.display()))?;
     if exec {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;

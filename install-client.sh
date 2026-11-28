@@ -330,7 +330,29 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
             if ! pgrep -f "murmur-player.py" >/dev/null 2>&1; then
                 setsid nohup "$HOME/.local/bin/murmur-player.py" --daemon >/dev/null 2>&1 &
             fi
-            pkill -SIGUSR2 -x waybar 2>/dev/null || true
+            # SIGUSR2 reloads config+css, but a font installed during this
+            # session is invisible to a running waybar's fontconfig cache —
+            # when the font file is younger than the waybar process, a full
+            # restart is the only way the island gets Unbounded/Onest.
+            _wb_restart=""
+            if pgrep -x waybar >/dev/null 2>&1; then
+                _font="$HOME/.local/share/fonts/murmur/Unbounded.ttf"
+                _wpid=$(pgrep -x waybar | head -1)
+                _wstart=$(stat -c %Y "/proc/$_wpid" 2>/dev/null || echo 0)
+                _ftime=$(stat -c %Y "$_font" 2>/dev/null || echo 0)
+                if [ "$_ftime" -gt "$_wstart" ]; then _wb_restart=yes; fi
+            fi
+            if [ -n "$_wb_restart" ]; then
+                _wb_args=$(ps -o args= -C waybar 2>/dev/null | head -1)
+                pkill -x waybar 2>/dev/null || true
+                sleep 1
+                if [ -n "$_wb_args" ]; then
+                    setsid nohup $_wb_args >/dev/null 2>&1 &
+                    ok "waybar restarted — fresh fonts picked up"
+                fi
+            else
+                pkill -SIGUSR2 -x waybar 2>/dev/null || true
+            fi
             if pgrep -x swaync >/dev/null 2>&1; then
                 # Restart with the exact original command line — the
                 # config/css paths are user-specific (e.g. under hypr/)
