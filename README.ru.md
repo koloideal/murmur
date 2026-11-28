@@ -71,7 +71,8 @@ systemctl --user start murmurd && murmurd doctor
 
 3. **Телефон** — возьмите `murmur-android.apk` из
 [Releases](https://github.com/koloideal/murmur/releases) (совместимо с Obtainium),
-выполните `murmurctl invite` на ноутбуке, отсканируйте QR.
+выполните `murmurctl invite` на ноутбуке, отсканируйте QR —
+визуальный гайд: [docs/pairing.md](docs/pairing.md).
 
 Обновление — это повторный запуск того же инсталлера.
 

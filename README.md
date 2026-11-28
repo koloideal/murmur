@@ -69,7 +69,8 @@ systemctl --user start murmurd && murmurd doctor
 
 3. **Phone** — grab `murmur-android.apk` from
 [Releases](https://github.com/koloideal/murmur/releases) (Obtainium-friendly),
-run `murmurctl invite` on a laptop, scan the QR.
+run `murmurctl invite` on a laptop, scan the QR —
+visual walkthrough: [docs/pairing.md](docs/pairing.md).
 
 Updating is re-running the same installer.
 
