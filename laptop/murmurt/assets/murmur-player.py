@@ -135,63 +135,6 @@ class Hyprland:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def cursor_pos() -> tuple[int, int] | None:
-    """Global cursor position — the click that opened the popup is the
-    best signal for which monitor the user means."""
-    try:
-        out = subprocess.run(
-            ["hyprctl", "cursorpos"], capture_output=True, text=True,
-            timeout=1).stdout
-        x, _, y = out.strip().partition(",")
-        return int(x.strip()), int(y.strip())
-    except Exception:
-        return None
-
-
-def monitors() -> list[dict]:
-    """hyprctl monitors with logical sizes folded in for hit-testing."""
-    try:
-        out = subprocess.run(
-            ["hyprctl", "monitors", "-j"], capture_output=True, text=True,
-            timeout=1).stdout
-        mons = json.loads(out)
-        for m in mons:
-            scale = m.get("scale") or 1
-            m["lw"] = int(m.get("width", 0) / scale)
-            m["lh"] = int(m.get("height", 0) / scale)
-        return mons
-    except Exception:
-        return []
-
-
-def monitor_at(mons: list[dict], x: int, y: int) -> dict | None:
-    return next(
-        (m for m in mons
-         if m["x"] <= x < m["x"] + m["lw"] and m["y"] <= y < m["y"] + m["lh"]),
-        None)
-
-
-def island_anchor_on_clicked_monitor() -> tuple[int, int, dict | None]:
-    """Island center-x/popup-y translated onto the monitor where the
-    click landed.
-
-    The island publishes the geometry of whichever bar the AT-SPI probe
-    found first; identical bars put the island at the same bar-local
-    spot on every output, so shifting by the monitor offset lands the
-    popup under the island that was actually clicked.
-    """
-    cx, y = island_anchor()
-    mons = monitors()
-    cur = cursor_pos()
-    if not mons or cur is None or not cx:
-        return cx, y, None
-    clicked = monitor_at(mons, cur[0], cur[1])
-    measured = monitor_at(mons, cx, y)
-    if clicked is None or measured is None or clicked is measured:
-        return cx, y, clicked or measured
-    return (cx + clicked["x"] - measured["x"],
-            y + clicked["y"] - measured["y"], clicked)
-
 def island_anchor() -> tuple[int, int]:
     """(center-x, y) published by the island's media stream —
     y = pill bottom + the island's own horizontal gap, so the popup
@@ -204,6 +147,21 @@ def island_anchor() -> tuple[int, int]:
         return cx, y
     except (OSError, ValueError):
         return 0, POPUP_Y
+
+
+def island_centered_x(width: int = WINDOW_WIDTH) -> int:
+    """Window x that centers it under the waybar murmur island.
+
+    The island's media stream publishes its center-x every frame;
+    fall back to a fixed spot when the file is missing or stale.
+    """
+    cx, _ = island_anchor()
+    return max(8, cx - width // 2) if cx else FALLBACK_X
+
+
+def popup_y() -> int:
+    _, y = island_anchor()
+    return y
 
 
 # --- MPRIS ------------------------------------------------------------------
@@ -291,9 +249,6 @@ class PlayerWindow(Gtk.ApplicationWindow):
         self._position_us = 0
         self._art_path: str | None = None
         self._place_tries = 0
-        # Frozen at construction: the cursor sits on the clicked island
-        # right now, but the user may flick it away mid-placement.
-        self._anchor = island_anchor_on_clicked_monitor()
 
         keys = Gtk.ShortcutController()
         for keyval, action in self._key_bindings():
@@ -370,10 +325,8 @@ class PlayerWindow(Gtk.ApplicationWindow):
         scrim = Gtk.Box(hexpand=True, vexpand=True)
         scrim.add_css_class("scrim")
 
-        self._art = Gtk.Picture(can_shrink=True,
-                                content_fit=Gtk.ContentFit.COVER,
-                                valign=Gtk.Align.CENTER)
-        self._art.set_size_request(132, 132)
+        self._art = Gtk.Picture(can_shrink=True)
+        self._art.set_size_request(96, 96)
         self._art.add_css_class("art")
 
         self._title = Gtk.Label(xalign=0, ellipsize=3, max_width_chars=28)
@@ -457,12 +410,8 @@ class PlayerWindow(Gtk.ApplicationWindow):
         """
         if self.get_surface() is None:
             return True
-        cx, y, mon = self._anchor
-        x = max(8, cx - WINDOW_WIDTH // 2) if cx else FALLBACK_X
-        if mon is not None:
-            # clamp inside the clicked monitor — never straddle outputs
-            x = max(mon["x"] + 8,
-                    min(x, mon["x"] + mon["lw"] - WINDOW_WIDTH - 8))
+        x = island_centered_x()
+        y = popup_y()
         if Hyprland.client_at(APP_ID) == [x, y]:
             return False
         if self._place_tries >= PLACE_TRIES:
