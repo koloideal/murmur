@@ -263,7 +263,7 @@ pub fn init(args: &[String]) -> anyhow::Result<()> {
 fn prompt(label: &str, default: Option<&str>) -> anyhow::Result<String> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
-        anyhow::bail!("missing flag — pass it explicitly or run on a TTY");
+        anyhow::bail!("missing {label} — pass it explicitly or run on a TTY");
     }
     match default {
         Some(d) => eprint!("{label} [{d}]: "),

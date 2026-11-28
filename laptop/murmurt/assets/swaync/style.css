@@ -79,6 +79,7 @@
 .control-center .notification .time {
     font-family: "Onest";
 }
+
 /* Action buttons ("Mark as read" etc.) — gruvbox lane matching the popup. */
 .notification-action button {
     font-family: "Onest", sans-serif;

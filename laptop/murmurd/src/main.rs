@@ -82,9 +82,24 @@ async fn main() -> anyhow::Result<()> {
     // A second murmurd would hijack the ctl socket and the server conn.
     let _lock = instance_lock()?;
 
-    let cfg = config::Config::load().context("load config")?;
-    let secrets = config::Secrets::load()
-        .context("load secrets — run `murmurd init` (bootstrap) or pair this device first")?;
+    let cfg = match config::Config::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            // First-run and half-provisioned states are operational
+            // errors. Print the way forward, not an anyhow backtrace.
+            eprintln!("cannot load config: {e:#}");
+            eprintln!("provision first: `murmurd join --code …` or `murmurd init`");
+            std::process::exit(2);
+        }
+    };
+    let secrets = match config::Secrets::load() {
+        Ok(secrets) => secrets,
+        Err(e) => {
+            eprintln!("cannot load secrets: {e:#}");
+            eprintln!("this device is not in a family yet — pair it or run `murmurd init`");
+            std::process::exit(2);
+        }
+    };
     tracing::info!(
         "murmurd {} ({}) → {}",
         secrets.device_id,
@@ -285,10 +300,14 @@ async fn doctor() -> anyhow::Result<()> {
 
     if bad == 0 {
         println!("all good");
-        Ok(())
     } else {
-        anyhow::bail!("{bad} problem(s) found")
+        // A doctor failure is an expected operational state, not an
+        // internal error — don't let anyhow turn it into a backtrace
+        // when the user runs with RUST_BACKTRACE=1.
+        println!("{bad} problem(s) found");
+        std::process::exit(1);
     }
+    Ok(())
 }
 
 /// `murmurd join --code <invite> [--name X]` — join the family through an
@@ -398,8 +417,8 @@ _murmurd() {
     _describe 'command' cmds
   else
     case $words[2] in
-      init) _arguments '--server[relay url]:url:' '--name[device name]:name:' '--kind[family kind]:kind:(serverful serverless)' ;;
-      join|pair) _arguments '--server[relay url]:url:' '--code[invite code]:code:' ;;
+      init) _arguments '--server[relay url]:url:' '--name[device name]:name:' '--kind[family kind]:kind:(serverful serverless)' '--device-id[relay-issued device id]:id:' '--token[relay-issued auth token]:token:' '--family[family display name]:name:' ;;
+      join|pair) _arguments '--server[relay url]:url:' '--code[invite code]:code:' '--name[device name]:name:' ;;
       completions) _arguments '1:shell:(bash zsh fish)' ;;
     esac
   fi
@@ -415,9 +434,13 @@ _murmurd "$@"
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
   elif [ "${COMP_WORDS[1]}" = "completions" ]; then
     COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur"))
-  elif [ "${COMP_WORDS[1]}" = "init" ] || [ "${COMP_WORDS[1]}" = "join" ] || [ "${COMP_WORDS[1]}" = "pair" ]; then
+  elif [ "${COMP_WORDS[1]}" = "init" ]; then
     case "$prev" in
-      murmurd|init|join|pair) COMPREPLY=($(compgen -W "--server --name --kind --code" -- "$cur")) ;;
+      murmurd|init) COMPREPLY=($(compgen -W "--server --name --kind --device-id --token --family" -- "$cur")) ;;
+    esac
+  elif [ "${COMP_WORDS[1]}" = "join" ] || [ "${COMP_WORDS[1]}" = "pair" ]; then
+    case "$prev" in
+      murmurd|join|pair) COMPREPLY=($(compgen -W "--server --code --name" -- "$cur")) ;;
     esac
   fi
 }
@@ -430,6 +453,15 @@ complete -c murmurd -n '__fish_use_subcommand' -a install -d 'systemd user unit'
 complete -c murmurd -n '__fish_use_subcommand' -a doctor -d 'check config + relay'
 complete -c murmurd -n '__fish_use_subcommand' -a completions -d 'shell completions on stdout'
 complete -c murmurd -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
+complete -c murmurd -n '__fish_seen_subcommand_from init' -l server -d 'relay url'
+complete -c murmurd -n '__fish_seen_subcommand_from init' -l name -d 'device name'
+complete -c murmurd -n '__fish_seen_subcommand_from init' -l kind -a 'serverful serverless'
+complete -c murmurd -n '__fish_seen_subcommand_from init' -l device-id -d 'relay-issued device id'
+complete -c murmurd -n '__fish_seen_subcommand_from init' -l token -d 'relay-issued auth token'
+complete -c murmurd -n '__fish_seen_subcommand_from init' -l family -d 'family display name'
+complete -c murmurd -n '__fish_seen_subcommand_from join' -l server -d 'relay url or inviter ip'
+complete -c murmurd -n '__fish_seen_subcommand_from join' -l code -d 'invite code'
+complete -c murmurd -n '__fish_seen_subcommand_from join' -l name -d 'device name'
 "#,
         other => anyhow::bail!("unknown shell {other:?} — bash|zsh|fish"),
     };

@@ -47,23 +47,32 @@ fn distro() -> String {
 }
 
 /// Package install hint for the missing items, per distro family.
-fn install_hint(distro: &str, missing: &[&str]) -> Option<String> {
-    // rough mapping; names follow arch since that's the author's distro
+fn install_hint(distro: &str, missing: &[String]) -> Option<String> {
+    // names follow arch, then get mapped for debian/fedora only loosely —
+    // the point is a starting command, not a package-database clone.
     let mut pkgs: Vec<&str> = Vec::new();
-    for &m in missing {
-        match m {
-            "waybar" => pkgs.push("waybar"),
-            "hyprctl" => pkgs.push("hyprland"),
-            "python3" => pkgs.push("python"),
-            "grim" => pkgs.push("grim"),
-            "wl-copy/wl-paste" => pkgs.push("wl-clipboard"),
-            "playerctl" => pkgs.push("playerctl"),
-            "fc-cache" => pkgs.push("fontconfig"),
-            "python-gi/gtk4" => pkgs.push("python-gobject gtk4"),
-            "python-atspi" => pkgs.push("python-atspi"),
-            "python-PIL" => pkgs.push("python-pillow"),
-            "python-cairo" => pkgs.push("python-cairo"),
-            _ => {}
+    for m in missing {
+        let pkg = match m.as_str() {
+            s if s.starts_with("waybar") => Some("waybar"),
+            s if s.starts_with("hyprctl") => Some("hyprland"),
+            s if s.starts_with("python3") => Some("python"),
+            s if s.starts_with("python-gi") => Some("python-gobject gtk4"),
+            s if s.starts_with("python-atspi") => Some("python-atspi"),
+            s if s.starts_with("python-PIL") => Some("python-pillow"),
+            s if s.starts_with("python-cairo") => Some("python-cairo"),
+            s if s.starts_with("playerctl") => Some("playerctl"),
+            s if s.starts_with("wl-copy") => Some("wl-clipboard"),
+            s if s.starts_with("grim") => Some("grim"),
+            s if s.starts_with("fc-cache") => Some("fontconfig"),
+            s if s.starts_with("font: JetBrainsMono") => Some("ttf-jetbrains-mono-nerd"),
+            _ => None,
+        };
+        if let Some(pkg) = pkg {
+            for p in pkg.split(' ') {
+                if !pkgs.contains(&p) {
+                    pkgs.push(p);
+                }
+            }
         }
     }
     if pkgs.is_empty() {
@@ -78,33 +87,58 @@ fn install_hint(distro: &str, missing: &[&str]) -> Option<String> {
     })
 }
 
+#[derive(Default)]
+struct Missing {
+    all: Vec<String>,
+    required: Vec<String>,
+}
+
+fn check(missing: &mut Missing, label: impl Into<String>, ok: bool, required: bool) {
+    let label = label.into();
+    let mark = if ok { "ok  " } else if required { "MISS" } else { "warn" };
+    println!("  [{mark}] {label}");
+    if !ok {
+        if required {
+            missing.required.push(label.clone());
+        }
+        missing.all.push(label);
+    }
+}
+
+fn swaync_rules_ok(config: &std::path::Path) -> (bool, bool) {
+    let Ok(text) = std::fs::read_to_string(config) else {
+        return (false, false);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (false, false);
+    };
+    let mirror = &v["notification-visibility"]["murmur-mirror"];
+    let rules = mirror["state"] == "enabled"
+        && mirror["desktop-entry"] == "^dev\\.murmur/"
+        && mirror["override-urgency"] == "low";
+    let inline = v["notification-inline-replies"] == true;
+    (rules, inline)
+}
+
 pub fn doctor() -> Result<()> {
     let distro = distro();
     println!("murmurt doctor — distro: {distro}\n");
 
-    let mut missing: Vec<&str> = Vec::new();
-    let mut check = |label: &str, ok: bool, required: bool| {
-        let mark = if ok { "ok  " } else if required { "MISS" } else { "warn" };
-        println!("  [{mark}] {label}");
-        if !ok {
-            missing.push(Box::leak(label.split(' ').next().unwrap_or(label).to_string().into_boxed_str()));
-        }
-    };
-
-    check("waybar", have("waybar"), true);
-    check("hyprctl (hyprland)", have("hyprctl"), true);
-    check("python3", have("python3"), true);
-    check("python-gi/gtk4", gtk4(), true);
-    check("python-atspi (hover hotkeys, geometry)", python_module("gi") && python_module("gi.repository.Atspi") || python_module("atspi"), false);
-    check("python-PIL", python_module("PIL"), false);
-    check("python-cairo", python_module("cairo"), false);
-    check("playerctl", have("playerctl"), true);
-    check("wl-copy/wl-paste", have("wl-copy") && have("wl-paste"), true);
-    check("grim", have("grim"), false);
-    check("fc-cache", have("fc-cache"), true);
-    check("font: JetBrainsMono Nerd Font", font_installed("JetBrainsMono"), true);
-    check("font: Unbounded", font_installed("Unbounded"), false);
-    check("font: Onest", font_installed("Onest"), false);
+    let mut missing = Missing::default();
+    check(&mut missing, "waybar", have("waybar"), true);
+    check(&mut missing, "hyprctl (hyprland)", have("hyprctl"), true);
+    check(&mut missing, "python3", have("python3"), true);
+    check(&mut missing, "python-gi/gtk4", gtk4(), true);
+    check(&mut missing, "python-atspi (hover hotkeys, geometry)", python_module("gi") && python_module("gi.repository.Atspi") || python_module("atspi"), false);
+    check(&mut missing, "python-PIL", python_module("PIL"), false);
+    check(&mut missing, "python-cairo", python_module("cairo"), false);
+    check(&mut missing, "playerctl", have("playerctl"), true);
+    check(&mut missing, "wl-copy/wl-paste", have("wl-copy") && have("wl-paste"), true);
+    check(&mut missing, "grim", have("grim"), false);
+    check(&mut missing, "fc-cache", have("fc-cache"), true);
+    check(&mut missing, "font: JetBrainsMono Nerd Font", font_installed("JetBrainsMono"), true);
+    check(&mut missing, "font: Unbounded", font_installed("Unbounded"), false);
+    check(&mut missing, "font: Onest", font_installed("Onest"), false);
 
     let home = std::env::var("HOME").unwrap_or_default();
     for f in [
@@ -115,44 +149,83 @@ pub fn doctor() -> Result<()> {
         format!("{home}/.local/bin/murmur-player-swipe.sh"),
         format!("{home}/.local/share/dbus-1/services/murmur.player.service"),
     ] {
-        check(&format!("file: {f}"), std::path::Path::new(&f).exists(), true);
+        check(&mut missing, format!("file: {f}"), std::path::Path::new(&f).exists(), true);
     }
 
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
     let sock = format!("{runtime}/murmur.sock");
-    check("murmurd socket", std::path::Path::new(&sock).exists(), true);
-    check("hover daemon running", have("pgrep") && Command::new("pgrep").args(["-f", "murmur-island-hover"]).output().map(|o| o.status.success()).unwrap_or(false), false);
+    check(&mut missing, "murmurd socket", std::path::Path::new(&sock).exists(), true);
+    check(&mut missing, "hover daemon running", have("pgrep") && Command::new("pgrep").args(["-f", "murmur-island-hover"]).output().map(|o| o.status.success()).unwrap_or(false), false);
 
-    let all_missing: Vec<&str> = missing.clone();
-    let missing: Vec<&str> = missing.iter().filter(|m| !m.starts_with("file:") && !m.starts_with("murmurd") && !m.starts_with("hover") && !m.starts_with("font:")).copied().collect();
+    // Notification popups are half the visual product. A green island
+    // beside a swaync that never got the murmur rules is exactly the
+    // failure doctor exists to catch.
+    check(&mut missing, "swaync binary", have("swaync"), false);
+    let (swaync_config, swaync_style) = crate::install::swaync_target_paths();
+    let style_text = std::fs::read_to_string(&swaync_style).unwrap_or_default();
+    let style_ok = style_text.contains(".notification.low")
+        && style_text.contains("Unbounded")
+        && style_text.contains("Onest");
+    check(
+        &mut missing,
+        format!("swaync popup stylesheet ({})", swaync_style.display()),
+        style_ok,
+        true,
+    );
+    let tag_ok = swaync_style
+        .parent()
+        .map(|d| d.join("murmur-tag.png").exists())
+        .unwrap_or(false);
+    check(&mut missing, "swaync murmur tag image", tag_ok, true);
+    let (rules_ok, inline_ok) = swaync_rules_ok(&swaync_config);
+    check(
+        &mut missing,
+        format!("swaync murmur visibility rules ({})", swaync_config.display()),
+        rules_ok,
+        true,
+    );
+    check(&mut missing, "swaync inline replies", inline_ok, false);
+
     println!();
-    if all_missing.is_empty() {
+    if missing.all.is_empty() {
         println!("everything essential is present.");
     } else {
-        if !missing.is_empty() {
-            if let Some(hint) = install_hint(&distro, &missing) {
+        let package_missing: Vec<String> = missing
+            .all.iter()
+            .filter(|m| {
+                !m.starts_with("file:")
+                    && !m.starts_with("murmurd")
+                    && !m.starts_with("hover")
+                    && !m.starts_with("font: Unbounded")
+                    && !m.starts_with("font: Onest")
+                    && !m.starts_with("swaync")
+            })
+            .cloned()
+            .collect();
+        if !package_missing.is_empty() {
+            if let Some(hint) = install_hint(&distro, &package_missing) {
                 println!("missing packages, try:\n  {hint}");
             }
         }
-        // every failure class gets a fix hint — no dead ends
-        for m in &all_missing {
-            if m.starts_with("file:") {
-                println!("files missing — reinstall the island:\n  murmurt install");
-                break;
-            }
+        if missing.all.iter().any(|m| m.starts_with("file:") || m.starts_with("swaync")) {
+            println!("island/popup files or rules missing — repair with:\n  murmurt install");
         }
-        if all_missing.iter().any(|m| m.starts_with("font: Unbounded") || m.starts_with("font: Onest")) {
+        if missing.all.iter().any(|m| m.starts_with("font: Unbounded") || m.starts_with("font: Onest")) {
             println!("island fonts missing — they are embedded, reinstall:\n  murmurt install");
         }
-        if all_missing.iter().any(|m| m.starts_with("font: JetBrainsMono")) {
+        if missing.all.iter().any(|m| m.starts_with("font: JetBrainsMono")) {
             println!("JetBrainsMono Nerd Font missing — install it with your package manager (e.g. ttf-jetbrains-mono-nerd)");
         }
-        if all_missing.iter().any(|m| m.starts_with("murmurd")) {
+        if missing.all.iter().any(|m| m.starts_with("murmurd")) {
             println!("murmurd not running — start it:\n  systemctl --user start murmurd   # or: murmurd run");
         }
-        if all_missing.iter().any(|m| m.starts_with("hover")) {
+        if missing.all.iter().any(|m| m.starts_with("hover")) {
             println!("hover daemon not running — it autostarts via hyprland exec-once; re-login or run murmur-island-hover.py manually");
         }
+    }
+    if !missing.required.is_empty() {
+        println!("{} required problem(s) found", missing.required.len());
+        std::process::exit(1);
     }
     Ok(())
 }

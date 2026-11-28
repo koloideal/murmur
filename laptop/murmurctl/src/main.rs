@@ -220,6 +220,17 @@ fn print_help(p: &Paint) {
     println!();
 }
 
+/// The daemon stores ordered dial candidates per peer (front = last
+/// proven). Accept the legacy single-string shape too — old daemons
+/// still answer it, and downgrade tolerance costs one branch.
+fn primary_lan_addr(v: &serde_json::Value) -> Option<&str> {
+    v.as_str().or_else(|| {
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+    })
+}
+
 fn ago(ts: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -272,7 +283,8 @@ fn cmd_status() -> anyhow::Result<()> {
         p.dim(d["self"].as_str().unwrap_or("?")),
         state,
     );
-    println!("  relay   {}", d["server"].as_str().unwrap_or("?"));
+    let server = d["server"].as_str().filter(|s| !s.is_empty());
+    println!("  relay   {}", server.unwrap_or("— (serverless)"));
     let fam_name = d["family_name"].as_str().filter(|s| !s.is_empty());
     println!(
         "  family  {} {}",
@@ -293,7 +305,7 @@ fn cmd_status() -> anyhow::Result<()> {
             .iter()
             .filter_map(|p| p.as_str())
             .map(|p| {
-                let addr = addrs.and_then(|m| m.get(p)).and_then(|v| v.as_str());
+                let addr = addrs.and_then(|m| m.get(p)).and_then(primary_lan_addr);
                 let ms = rtt
                     .and_then(|m| m.get(p))
                     .and_then(|v| v.as_u64())
@@ -314,7 +326,7 @@ fn cmd_status() -> anyhow::Result<()> {
         // say so instead of showing nothing.
         let list = addrs
             .iter()
-            .map(|(id, a)| format!("{id} {}", a.as_str().unwrap_or("?")))
+            .map(|(id, a)| format!("{id} {}", primary_lan_addr(a).unwrap_or("?")))
             .collect::<Vec<_>>()
             .join("  ");
         println!("  lan     {}", p.dim(format!("↻ redialing {list}")));
@@ -812,7 +824,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                         (d["lan_peers"].as_array(), d["lan_addrs"].as_object())
                     {
                         for peer in peers.iter().filter_map(|v| v.as_str()) {
-                            if let Some(a) = addrs.get(peer).and_then(|v| v.as_str()) {
+                            if let Some(a) = addrs.get(peer).and_then(primary_lan_addr) {
                                 if a.starts_with(&ip) {
                                     linked = Some(peer.to_string());
                                     break;
@@ -952,6 +964,7 @@ fn cmd_uninstall(yes: bool) -> anyhow::Result<()> {
         "murmur-island-hover.py",
         "murmur-player.py",
         "murmur-player-toggle.sh",
+        "murmur-player-swipe.sh",
     ]
     .map(|b| bin.join(b));
     let dbus = xdg_data.join("dbus-1/services/murmur.player.service");
@@ -1109,4 +1122,21 @@ fn cmd_uninstall(yes: bool) -> anyhow::Result<()> {
         p.green("✓")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::primary_lan_addr;
+
+    #[test]
+    fn primary_lan_addr_reads_candidate_array_and_legacy_string() {
+        // The wire shape that regressed `dial`: candidates are arrays,
+        // front is the freshly proven rendezvous.
+        let arr = serde_json::json!(["192.168.31.46:17894", "10.0.0.8:17894"]);
+        assert_eq!(primary_lan_addr(&arr), Some("192.168.31.46:17894"));
+        let legacy = serde_json::json!("192.168.31.46:17894");
+        assert_eq!(primary_lan_addr(&legacy), Some("192.168.31.46:17894"));
+        let empty = serde_json::json!([]);
+        assert_eq!(primary_lan_addr(&empty), None);
+    }
 }

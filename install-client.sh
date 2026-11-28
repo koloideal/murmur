@@ -157,7 +157,7 @@ if [ "$(id -u)" -eq 0 ]; then
     printf '\n' >&2
 fi
 if ! have_tty; then
-    warn "no tty — questions are skipped (nothing gets paired)"
+    warn "no tty — questions use their defaults; nothing gets paired"
     warn "to pair non-interactively: ... | sh -s -- --server wss://HOST --code XXXX-XXXX"
     printf '\n' >&2
 fi
@@ -325,10 +325,10 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
                 hyprctl reload >/dev/null 2>&1 || true
             fi
             if ! pgrep -f murmur-island-hover.py >/dev/null 2>&1; then
-                setsid nohup "$BIN/murmur-island-hover.py" >/dev/null 2>&1 &
+                setsid nohup "$HOME/.local/bin/murmur-island-hover.py" >/dev/null 2>&1 &
             fi
             if ! pgrep -f "murmur-player.py" >/dev/null 2>&1; then
-                setsid nohup "$BIN/murmur-player.py" --daemon >/dev/null 2>&1 &
+                setsid nohup "$HOME/.local/bin/murmur-player.py" --daemon >/dev/null 2>&1 &
             fi
             pkill -SIGUSR2 -x waybar 2>/dev/null || true
             if pgrep -x swaync >/dev/null 2>&1; then

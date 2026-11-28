@@ -666,7 +666,7 @@ async fn link_writer(
 /// subnet change — and TCP alone would sit quiet for minutes.
 const LINK_IDLE: std::time::Duration = std::time::Duration::from_secs(20);
 
-async fn link_reader(
+pub(crate) async fn link_reader(
     shared: Arc<Shared>,
     hub: Arc<Hub>,
     r: tokio::net::tcp::OwnedReadHalf,
@@ -808,17 +808,13 @@ async fn link_reader(
                         break;
                     }
                 }
-                if owner != Some(env.from) {
-                    // Forwarded frame — no link bookkeeping, just
-                    // dedupe + dispatch + onward flood.
-                    if shared.ingest(&hub, env.from, env.seq, &msg) {
-                        shared.lan_forward(&env, &tx);
-                    }
-                    continue;
-                }
-                // The peer's advertised lan_addr:tcp_port names where
+                // The sender's advertised lan_addr:tcp_port names where
                 // IT accepts dials — a hint, not proof: the live
-                // socket's remote addr wins while the link is up.
+                // socket's remote addr wins while the link is up. This
+                // applies to forwarded beacons too: on broadcast-filtered
+                // serverless meshes they are the only way a member two
+                // hops away learns a dial candidate before its transit
+                // node disappears.
                 if let Message::LanBeacon {
                     lan_addr: Some(ip),
                     tcp_port,
@@ -828,6 +824,14 @@ async fn link_reader(
                     if let Ok(ip) = ip.parse::<std::net::IpAddr>() {
                         shared.lan_addr_hint(env.from, SocketAddr::new(ip, *tcp_port));
                     }
+                }
+                if owner != Some(env.from) {
+                    // Forwarded frame — no link bookkeeping, just
+                    // dedupe + dispatch + onward flood.
+                    if shared.ingest(&hub, env.from, env.seq, &msg) {
+                        shared.lan_forward(&env, &tx);
+                    }
+                    continue;
                 }
                 // First-seen frames also flood onward to our other
                 // links — the serverless mesh is multi-hop (phone ⇄

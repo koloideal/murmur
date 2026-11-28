@@ -127,13 +127,68 @@ impl<'a> Scan<'a> {
         }
         None
     }
+
+    /// Byte position right after the `{` of the named object key,
+    /// plus whether the object has any entries.
+    pub fn object_open(&self, key: &str) -> Option<(usize, bool)> {
+        let keypos = find_key_outside_comments(self.text, key)?;
+        let after = &self.text[keypos..];
+        let colon = after.find(':')?;
+        let brace_rel = after[colon..].find('{')?;
+        let brace_abs = keypos + colon + brace_rel;
+        let nonempty = next_meaningful_byte(self.text, brace_abs + 1)
+            .map(|(_, c)| c != b'}')
+            .unwrap_or(false);
+        Some((brace_abs + 1, nonempty))
+    }
+
+    /// Position of the `}` closing the object value of `key`.
+    pub fn object_close(&self, key: &str) -> Option<usize> {
+        let keypos = find_key_outside_comments(self.text, key)?;
+        let after = &self.text[keypos..];
+        let colon = after.find(':')?;
+        let brace_rel = after[colon..].find('{')?;
+        let brace_abs = keypos + colon + brace_rel;
+        self.matching_close(brace_abs, b'}')
+    }
+
+    /// Position of the root object's closing brace.
+    pub fn root_close(&self) -> Option<usize> {
+        let (open, _) = self
+            .structural
+            .first()
+            .filter(|(_, c)| *c == b'{')
+            .copied()?;
+        self.matching_close(open, b'}')
+    }
+
+    /// Matching close for an already-located opening structural char.
+    fn matching_close(&self, open_pos: usize, close: u8) -> Option<usize> {
+        let mut depth = 0i32;
+        for &(pos, c) in self.structural.iter() {
+            if pos <= open_pos {
+                continue;
+            }
+            match c {
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => {
+                    if depth == 0 && c == close {
+                        return Some(pos);
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 /// Find `"key"` as a top-level-ish key: a quoted string in the text that
 /// is not inside a comment. We don't verify object depth — waybar
 /// configs are flat enough that the first hit is the real one, and the
 /// caller validates the final result anyway.
-fn find_key_outside_comments(text: &str, key: &str) -> Option<usize> {
+pub(crate) fn find_key_outside_comments(text: &str, key: &str) -> Option<usize> {
     let needle = format!("\"{key}\"");
     let bytes = text.as_bytes();
     let mut in_line_comment = false;
@@ -167,7 +222,7 @@ fn find_key_outside_comments(text: &str, key: &str) -> Option<usize> {
             i += 2;
             continue;
         }
-        if text[i..].starts_with(&needle) {
+        if text.is_char_boundary(i) && text[i..].starts_with(&needle) {
             return Some(i + needle.len());
         }
         i += 1;
@@ -273,5 +328,16 @@ pub fn insert_at(text: &str, pos: usize, fragment: &str) -> String {
     out.push_str(&text[..pos]);
     out.push_str(fragment);
     out.push_str(&text[pos..]);
+    out
+}
+
+/// Replace `text[start..end]` with `fragment` — the positional mergers
+/// use this when they intentionally collapse whitespace before a close
+/// brace instead of accreting one blank line per reinstall.
+pub fn replace_range(text: &str, start: usize, end: usize, fragment: &str) -> String {
+    let mut out = String::with_capacity(text.len() + fragment.len());
+    out.push_str(&text[..start]);
+    out.push_str(fragment);
+    out.push_str(&text[end..]);
     out
 }

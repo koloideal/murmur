@@ -418,6 +418,100 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_beacon_lands_as_dial_candidate() {
+        use crate::lan::{LinkDir, Transport};
+        use murmur_proto::DeviceKind;
+        use tokio::io::AsyncWriteExt;
+        with_env(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let family = FamilyKey::random();
+                let (n, _o, _l, _dial) = node(0x10, &family);
+                let wire_peer = DeviceId([0x20; 8]);
+                let phone = DeviceId([0x30; 8]);
+                n.pin(wire_peer, &PairKey::generate().public_b64(), DeviceKind::Laptop, None, &[]);
+                n.pin(phone, &PairKey::generate().public_b64(), DeviceKind::Phone, None, &[]);
+
+                // A real TCP pair — link_reader is the transport seam where
+                // mesh-forwarded frames arrive. The wire peer is the laptop;
+                // the phone's beacon reaches us only forwarded through it.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let (server, _) = listener.accept().await.unwrap();
+                let (r, _w) = server.into_split();
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                let (tx_hi, _rx_hi) = tokio::sync::mpsc::unbounded_channel();
+                let validated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hub = Hub::new();
+                let reader = tokio::spawn(crate::lan::link_reader(
+                    n.clone(),
+                    std::sync::Arc::new(hub),
+                    r,
+                    tx,
+                    tx_hi,
+                    validated,
+                    client.local_addr().ok(),
+                    Transport::Lan,
+                    LinkDir::Inbound,
+                ));
+
+                let write_beacon = async |client: &mut tokio::net::TcpStream,
+                                          from: DeviceId,
+                                          seq: u64,
+                                          lan_addr: &str| {
+                    let env = Envelope::seal(
+                        from,
+                        Route::All,
+                        seq,
+                        &family,
+                        &Message::LanBeacon {
+                            tcp_port: crate::lan::LINK_PORT,
+                            kind: if from == phone { DeviceKind::Phone } else { DeviceKind::Laptop },
+                            lan_addr: Some(lan_addr.into()),
+                        },
+                    )
+                    .unwrap();
+                    let mut line = env.to_json();
+                    line.push('\n');
+                    client.write_all(line.as_bytes()).await.unwrap();
+                };
+
+                write_beacon(&mut client, wire_peer, 1, "192.0.2.20").await;
+                for _ in 0..50 {
+                    if n.lan_peers().contains(&wire_peer) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert!(n.lan_peers().contains(&wire_peer), "wire peer adopted");
+
+                // The serverless failover case: broadcast is filtered, but the
+                // phone's beacon flooded through the laptop still names a dial
+                // candidate. Losing the transit laptop must not strand the mesh.
+                write_beacon(&mut client, phone, 1, "192.168.31.46").await;
+                for _ in 0..50 {
+                    if n.lan_addrs().contains_key(&phone) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    n.lan_addrs().get(&phone).and_then(|v| v.first()),
+                    Some(&"192.168.31.46:17894".parse().unwrap()),
+                    "forwarded beacons are discovery too — otherwise broadcast-filtered serverless meshes die with the transit node"
+                );
+
+                drop(client);
+                let _ = reader.await;
+            });
+        });
+    }
+
+    #[test]
     fn link_drop_dials_every_candidate_front_first() {
         use crate::lan::{LinkDir, Transport};
         use murmur_proto::DeviceKind;
