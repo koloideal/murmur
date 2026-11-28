@@ -691,8 +691,14 @@ pub fn install(no_merge: bool, waybar_config: Option<String>) -> Result<()> {
     let self_exe = std::env::current_exe()?;
     let same = fs::canonicalize(&self_exe).ok() == fs::canonicalize(&self_target).ok();
     if !same {
-        fs::copy(&self_exe, &self_target).context("installing murmurt itself")?;
-        fs::set_permissions(&self_target, fs::Permissions::from_mode(0o755))?;
+        // Write-then-rename, never copy-in-place: the island shells out
+        // to `murmurt geometry` every few seconds, and truncating a
+        // running binary fails with ETXTBSY. Rename is atomic and the
+        // old inode keeps serving the running process.
+        let tmp = bin.join(".murmurt.tmp");
+        fs::copy(&self_exe, &tmp).context("installing murmurt itself")?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&tmp, &self_target).context("installing murmurt itself")?;
         println!("  wrote {}", self_target.display());
     }
 
