@@ -448,13 +448,22 @@ fn merge_waybar_config(content: &str) -> Result<String> {
     Ok(out)
 }
 
+const CSS_SEED_MARK: &str = "/* created by murmurt install; murmurt uninstall removes it */";
+const CSS_SYSTEM_IMPORT: &str = "@import url(\"/etc/xdg/waybar/style.css\");";
+
 /// Starting content for a waybar style.css that install creates itself.
 fn waybar_css_seed() -> String {
+    let mut seed = format!("{CSS_SEED_MARK}\n");
     if Path::new("/etc/xdg/waybar/style.css").exists() {
-        "@import url(\"/etc/xdg/waybar/style.css\");\n".into()
-    } else {
-        String::new()
+        seed += CSS_SYSTEM_IMPORT;
+        seed.push('\n');
     }
+    seed
+}
+
+/// True only for a stylesheet install created that holds nothing else.
+fn is_css_seed(content: &str) -> bool {
+    content.trim().strip_prefix(CSS_SEED_MARK).is_some_and(|rest| matches!(rest.trim(), "" | CSS_SYSTEM_IMPORT))
 }
 
 fn merge_waybar(over: &Option<String>) -> Result<()> {
@@ -1049,7 +1058,7 @@ pub fn uninstall(waybar_config: Option<String>) -> Result<()> {
         if css.exists() {
             unmerge_file(&css, |base| merge_block(base, &waybar_style_body(), "css").ok(), |c| strip_block(c, "css"))?;
             // install created it from scratch — nothing of the user's left
-            if fs::read_to_string(&css).is_ok_and(|c| c.trim() == waybar_css_seed().trim()) {
+            if fs::read_to_string(&css).is_ok_and(|c| is_css_seed(&c)) {
                 fs::remove_file(&css)?;
                 println!("  removed {}", css.display());
             }
