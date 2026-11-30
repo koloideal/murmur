@@ -45,9 +45,12 @@ fn registry() -> Vec<Feature> {
 
 #[tokio::main]
 async fn main() {
-    // `murmurd doctor | head` must exit quietly, not panic on EPIPE.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    // `murmurd doctor | head` must exit quietly, not panic on EPIPE — but the
+    // daemon keeps SIGPIPE ignored: a paste reader hanging up must not kill it.
+    if std::env::args().nth(1).as_deref() != Some("run") {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
     if let Err(e) = real_main().await {
         eprintln!("error: {e:#}");
