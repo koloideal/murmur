@@ -931,6 +931,7 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
+ "libc",
  "qrcode",
  "serde_json",
 ]
@@ -944,6 +945,7 @@ dependencies = [
  "futures-util",
  "hex",
  "if-addrs",
+ "libc",
  "murmur-proto",
  "rustls",
  "serde",
@@ -969,6 +971,7 @@ dependencies = [
  "atspi",
  "clap",
  "clap_complete",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

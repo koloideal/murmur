@@ -8,6 +8,7 @@
 # systemd service and prints the bootstrap code.
 # Flags for non-interactive runs:
 #   --domain D  --addr A  --email E  --family-name N  --no-proxy  --no-firewall  --yes
+# (… | sudo sh -s -- --help lists them)
 set -eu
 
 REPO="${MURMUR_REPO:-koloideal/murmur}"
@@ -15,16 +16,39 @@ PREFIX="${PREFIX:-/usr/local/bin}"
 
 DOMAIN="" ADDR="" EMAIL="" FAMILY="" YES=""
 PROXY_CFG=auto FW_CFG=auto
+usage() {
+    cat <<'EOF'
+usage: install-server.sh [--domain D] [--addr HOST:PORT] [--email E] [--family-name N]
+                         [--no-proxy] [--no-firewall] [--yes]
+
+  --domain D         public domain for wss:// (empty = plain ws, no TLS)
+  --addr HOST:PORT   relay listen address (default 127.0.0.1:8770 behind a proxy,
+                     0.0.0.0:8770 otherwise)
+  --email E          Let's Encrypt account email
+  --family-name N    family name shown in status / list-devices
+  --no-proxy         don't configure nginx/caddy
+  --no-firewall      don't touch ufw/firewalld
+  --yes, -y          take every default, ask nothing
+  --help, -h         this text
+EOF
+}
+# val FLAG VALUE — a flag's value must exist and not be another flag
+val() {
+    case "${2-}" in
+        ''|-*) usage >&2; echo "install-server.sh: $1 needs a value" >&2; exit 2 ;;
+    esac
+}
 while [ $# -gt 0 ]; do
     case "$1" in
-        --domain)      DOMAIN="$2"; shift 2 ;;
-        --addr)        ADDR="$2"; shift 2 ;;
-        --email)       EMAIL="$2"; shift 2 ;;
-        --family-name) FAMILY="$2"; shift 2 ;;
+        --domain)      val "$1" "${2-}"; DOMAIN="$2"; shift 2 ;;
+        --addr)        val "$1" "${2-}"; ADDR="$2"; shift 2 ;;
+        --email)       val "$1" "${2-}"; EMAIL="$2"; shift 2 ;;
+        --family-name) val "$1" "${2-}"; FAMILY="$2"; shift 2 ;;
         --no-proxy)    PROXY_CFG=no; shift ;;
         --no-firewall) FW_CFG=no; shift ;;
         --yes|-y)      YES=yes; shift ;;
-        *) echo "unknown flag: $1" >&2; exit 1 ;;
+        -h|--help)     usage; exit 0 ;;
+        *) usage >&2; echo "install-server.sh: unknown flag: $1" >&2; exit 2 ;;
     esac
 done
 
@@ -235,7 +259,12 @@ esac
 
 URL="https://github.com/$REPO/releases/latest/download/murmurs-$TARGET"
 step "murmurs binary ($TARGET)"
-dl_cached "$URL" "$PREFIX/murmurs"
+dl_cached "$URL" "$PREFIX/murmurs" || \
+    die "download failed: $URL — check the network and that the release ships murmurs-$TARGET"
+# a typo'd command is harmless on every murmurs version; exit ≥126
+# means the binary itself can't execute on this box
+_rc=0; "$PREFIX/murmurs" __probe >/dev/null 2>&1 || _rc=$?
+[ "$_rc" -lt 126 ] || die "$PREFIX/murmurs can't execute here (exit $_rc) — wrong arch or noexec $PREFIX?"
 
 # ---- proxy config + TLS
 case "$PROXY" in
@@ -357,19 +386,30 @@ was_active=""
 if systemctl is-active --quiet murmurs 2>/dev/null; then was_active=yes; fi
 # upgrade path: the unit used to be murmur-server.service
 if [ -f /etc/systemd/system/murmur-server.service ]; then
-    systemctl disable --now murmur-server 2>/dev/null
+    systemctl disable --now murmur-server 2>/dev/null || true
     rm -f /etc/systemd/system/murmur-server.service
-    systemctl daemon-reload
+    systemctl daemon-reload || true
     was_active=yes
 fi
+_rc=0
 if [ -n "$FAMILY" ]; then
-    "$PREFIX/murmurs" install --addr "$ADDR" --family-name "$FAMILY" >/dev/null
+    _out=$("$PREFIX/murmurs" install --addr "$ADDR" --family-name "$FAMILY" 2>&1) || _rc=$?
 else
-    "$PREFIX/murmurs" install --addr "$ADDR" >/dev/null
+    _out=$("$PREFIX/murmurs" install --addr "$ADDR" 2>&1) || _rc=$?
+fi
+if [ "$_rc" -ne 0 ]; then
+    printf '%s\n' "$_out" >&2
+    die "murmurs install failed — details above; logs: journalctl -u murmurs -n 50"
 fi
 # enable --now only starts an inactive unit — restart when upgrading in place
-if [ -n "$was_active" ]; then systemctl restart murmurs; fi
-ok "murmurs.service enabled + started ($ADDR)"
+if [ -n "$was_active" ]; then
+    systemctl restart murmurs || die "murmurs failed to restart — journalctl -u murmurs -n 50"
+fi
+if systemctl is-active --quiet murmurs 2>/dev/null; then
+    ok "murmurs.service enabled + started ($ADDR)"
+else
+    warn "murmurs.service is not running — check: journalctl -u murmurs -n 50"
+fi
 
 # the CLI is authoritative; journald scrape is only a fallback (it races
 # the journal flush and is empty entirely on non-journald logging setups).
@@ -422,7 +462,7 @@ if [ -n "$code" ]; then
     short=${code##*bootstrap code: }
     lines="$lines|bootstrap   ${B}${C_GR}$short${R0}  ${D2}(one-shot — first device becomes the founder)${R0}"
     lines="$lines||${B}first laptop:${R0}  murmurd join --server $EP --code $short"
-    lines="$lines|${D2}lost the code?  sudo murmurs bootstrap-code${R0}"
+    lines="$lines|${D2}lost the code?  sudo murmurs bootstrap-code  (no sudo once in the murmur group)${R0}"
 else
     lines="$lines||family exists — invite new devices via ${B}murmurctl invite${R0}"
 fi

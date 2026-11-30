@@ -363,6 +363,7 @@ dependencies = [
  "base64",
  "futures-util",
  "hex",
+ "libc",
  "murmur-proto",
  "serde",
  "serde_json",

@@ -72,7 +72,7 @@ fn print_help() {
     for (l, t) in __art_off.iter().zip(TAG.lines()) {
         println!("  {}{}", paint("1;38;5;141", &format!("{l:<width$}", width = __aw)), paint("38;5;215", t));
     }
-    println!("  {}", dm("murmur theme - waybar island tooling"));
+    println!("  {}", dm("murmur theme — waybar island tooling"));
     println!();
     println!("  {}", bd("commands"));
     for (c, d) in [
@@ -85,12 +85,46 @@ fn print_help() {
         println!("  {} {}", ac(c), dm(d));
     }
     println!();
+    println!("  {}", dm("murmurt CMD --help for flags · murmurt --version"));
     println!("  {}", dm("the island runtime lives in ~/.local/bin after install"));
     println!();
 }
 
+/// `murmurt CMD --help`: the root disables clap's help flag (custom
+/// banner), so subcommand help is rendered here before parsing.
+fn subcommand_help() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(name) = args.first().filter(|a| !a.starts_with('-')) else { return false };
+    if !args[1..].iter().any(|a| a == "-h" || a == "--help") {
+        return false;
+    }
+    let mut cli = Cli::command();
+    cli.build();
+    match cli.find_subcommand_mut(name) {
+        Some(sub) => {
+            let _ = sub.print_long_help();
+            true
+        }
+        None => false,
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
+    // `murmurt doctor | head` must exit quietly, not panic on EPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    if subcommand_help() {
+        return;
+    }
+    if let Err(e) = run().await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if cli.help || cli.cmd.is_none() {
         print_help();

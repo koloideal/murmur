@@ -44,7 +44,35 @@ fn registry() -> Vec<Feature> {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
+    // `murmurd doctor | head` must exit quietly, not panic on EPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    if let Err(e) = real_main().await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// Per-command usage for `murmurd CMD --help`.
+fn usage(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "run" => "usage: murmurd run\nrun the daemon in the foreground (systemd does this for you)",
+        "init" => "usage: murmurd init [--kind serverless] [--name NAME] [--family NAME]\n\
+                   \x20      murmurd init --kind serverful --server URL --device-id ID --token HEX [--name NAME]\n\
+                   found a lan-only family on this machine, or provision relay-issued credentials\n\
+                   (--kind defaults to serverful when --server is given, serverless otherwise)",
+        "join" | "pair" => "usage: murmurd join --code INVITE|XXXX-XXXX [--server URL|IP[:PORT]] [--name NAME]\n\
+                            join a family with an invite from `murmurctl invite` on a member",
+        "install" => "usage: murmurd install\nwrite + enable the systemd user unit",
+        "doctor" => "usage: murmurd doctor\ncheck config, secrets, unit, wayland and relay",
+        "completions" => "usage: murmurd completions bash|zsh|fish",
+        _ => return None,
+    })
+}
+
+async fn real_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -59,7 +87,24 @@ async fn main() -> anyhow::Result<()> {
     // `murmurd init` / `murmurd join` — one-shot provisioning paths,
     // neither starts the daemon.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    // Help and version never run anything.
+    let first = args.first().map(String::as_str);
+    if args.iter().any(|a| a == "-h" || a == "--help") || first == Some("help") {
+        let target = if first == Some("help") { args.get(1).map(String::as_str) } else { first };
+        match target.filter(|t| !t.starts_with('-')) {
+            Some(cmd) => match usage(cmd) {
+                Some(u) => println!("{u}"),
+                None => anyhow::bail!("unknown command {cmd:?} — try `murmurd --help`"),
+            },
+            None => print_help(),
+        }
+        return Ok(());
+    }
+    if matches!(first, Some("-V" | "--version" | "version")) {
+        println!("murmurd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    match first {
         Some("run") => {}
         Some("init") => return config::init(&args[1..]),
         // `pair` stays a hidden alias — old invites and scripts print it.
@@ -67,10 +112,6 @@ async fn main() -> anyhow::Result<()> {
         Some("install") => return install::install_user_unit(),
         Some("doctor") => return doctor().await,
         Some("completions") => return print_completions(args.get(1).map(String::as_str)),
-        Some("-h") | Some("--help") | Some("help") => {
-            print_help();
-            return Ok(());
-        }
         Some(other) => anyhow::bail!("unknown command {other:?} — try `murmurd --help`"),
         None => {
             print_help();
@@ -324,13 +365,7 @@ async fn pair_join(args: &[String]) -> anyhow::Result<()> {
     let server = flag(args, "--server").map(str::to_owned);
     let name = flag(args, "--name")
         .map(str::to_owned)
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(config::hostname)
         .unwrap_or_else(|| "murmur-laptop".into());
 
     let paired = pair::join(code, &name, server.as_deref()).await?;
@@ -378,11 +413,11 @@ fn print_help() {
     for (l, t) in __art_off.iter().zip(tag.lines()) {
         println!("  {}{}", ac(&format!("{l:<width$}", width = __aw)), tg(t));
     }
-    println!("  {}", dm("murmur daemon - the murmur client daemon"));
+    println!("  {}", dm("murmur daemon — the laptop side of murmur"));
     println!();
     let rows: &[(&str, &str)] = &[
         ("murmurd run", "run the daemon"),
-        ("murmurd init", "name, server, credentials"),
+        ("murmurd init", "found a family (lan-only) or provision relay creds"),
         ("murmurd join", "join via invite code"),
         ("murmurd install", "systemd user unit"),
         ("murmurd doctor", "check config + relay"),
@@ -390,9 +425,10 @@ fn print_help() {
     ];
     println!("  {}", bd("commands"));
     for (c, d) in rows {
-        println!("  {} {}", cc(&format!("{c:<18}")), dm(d));
+        println!("  {} {}", cc(&format!("{c:<20}")), dm(d));
     }
     println!();
+    println!("  {}", dm("murmurd CMD --help for flags · murmurd --version"));
     println!("  {}", dm("control a running daemon with murmurctl"));
     println!();
 }
@@ -407,7 +443,7 @@ _murmurd() {
   local -a cmds
   cmds=(
     'run:run the daemon'
-    'init:name, server, credentials'
+    'init:found a family or provision relay creds'
     'join:join via invite code'
     'install:systemd user unit'
     'doctor:check config + relay'
@@ -447,7 +483,7 @@ _murmurd "$@"
 complete -F _murmurd murmurd
 "#,
         "fish" => r#"complete -c murmurd -n '__fish_use_subcommand' -a run -d 'run the daemon'
-complete -c murmurd -n '__fish_use_subcommand' -a init -d 'name, server, credentials'
+complete -c murmurd -n '__fish_use_subcommand' -a init -d 'found a family or provision relay creds'
 complete -c murmurd -n '__fish_use_subcommand' -a join -d 'join via invite code'
 complete -c murmurd -n '__fish_use_subcommand' -a install -d 'systemd user unit'
 complete -c murmurd -n '__fish_use_subcommand' -a doctor -d 'check config + relay'

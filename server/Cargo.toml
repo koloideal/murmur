@@ -6,6 +6,7 @@ license = "MIT"
 description = "murmur relay: auth, device registry, frame routing. Sees only ciphertext."
 
 [dependencies]
+libc = "0.2"
 murmur-proto = { path = "../shared/proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

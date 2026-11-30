@@ -557,8 +557,12 @@ fn wait_and_walk(p: &Paint, only: Option<&str>) -> anyhow::Result<()> {
     use std::io::Write;
     let started = std::time::Instant::now();
     let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let animate = std::io::stdout().is_terminal();
     let mut i = 0;
     println!("  {}", p.dim("ctrl-c finishes later with `murmurctl pair`"));
+    if !animate {
+        println!("  {}", p.dim("waiting for the device to scan or type the code…"));
+    }
     let req = loop {
         // Spinner ticks every 120ms; the daemon is asked every 6th tick.
         if i % 6 == 0 {
@@ -569,24 +573,30 @@ fn wait_and_walk(p: &Paint, only: Option<&str>) -> anyhow::Result<()> {
                 .flatten()
                 .find(|x| only.is_none_or(|s| x["session"].as_str() == Some(s)));
             if let Some(x) = found {
-                print!("\r\x1b[2K");
+                if animate {
+                    print!("\r\x1b[2K");
+                }
                 break x.clone();
             }
         }
         if started.elapsed() > std::time::Duration::from_secs(600) {
-            print!("\r\x1b[2K");
+            if animate {
+                print!("\r\x1b[2K");
+            }
             println!(
                 "  {}",
                 p.dim("no request within 10 minutes — the invite expired")
             );
             return Ok(());
         }
-        print!(
-            "\r  {} {}",
-            p.yellow(frames[i % frames.len()]),
-            p.dim("waiting for the device to scan or type the code…"),
-        );
-        std::io::stdout().flush()?;
+        if animate {
+            print!(
+                "\r  {} {}",
+                p.yellow(frames[i % frames.len()]),
+                p.dim("waiting for the device to scan or type the code…"),
+            );
+            std::io::stdout().flush()?;
+        }
         i += 1;
         std::thread::sleep(std::time::Duration::from_millis(120));
     };
@@ -596,7 +606,7 @@ fn wait_and_walk(p: &Paint, only: Option<&str>) -> anyhow::Result<()> {
 
     println!("  {} {} wants to join", p.green("›"), p.bold(name));
     println!();
-    if !tty_yes(p, "accept it?", true)? {
+    if !tty_yes(p, "accept it?", false)? {
         println!("  {}", p.dim("left pending — nothing was shared"));
         return Ok(());
     }
@@ -669,6 +679,10 @@ fn cmd_pair() -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // `murmurctl devices | head` must exit quietly, not panic on EPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     // clap's own help has no banner — intercept it for visual consistency
     let raw: Vec<String> = std::env::args().collect();
     if raw.len() == 2 && (raw[1] == "--help" || raw[1] == "-h") {
@@ -683,7 +697,7 @@ fn main() -> anyhow::Result<()> {
     let r = dispatch(cmd);
     if let Err(e) = r {
         let code = exit_code(&e);
-        eprintln!("{e:#}");
+        eprintln!("error: {e:#}");
         std::process::exit(code);
     }
     Ok(())
@@ -768,7 +782,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 let _ = tx.send(ok);
             });
 
-            let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "ⴇ", "⦿", "⦗", "⧈", "⬗"];
+            let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let animate = std::io::stdout().is_terminal();
             let mut i = 0usize;
             let probe = loop {
                 if let Ok(ok) = rx.try_recv() {
@@ -777,16 +792,20 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 if i * 90 > 2500 {
                     break None;
                 }
-                print!(
-                    "\r  {} {}",
-                    p.wrap("38;5;141", frames[i % frames.len()]),
-                    p.dim(format!("connecting to {probe_target}…"))
-                );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+                if animate {
+                    print!(
+                        "\r  {} {}",
+                        p.wrap("38;5;141", frames[i % frames.len()]),
+                        p.dim(format!("connecting to {probe_target}…"))
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }
                 std::thread::sleep(std::time::Duration::from_millis(90));
                 i += 1;
             };
-            print!("\r{}\r", " ".repeat(60));
+            if animate {
+                print!("\r\x1b[2K");
+            }
 
             match probe {
                 Some(true) => {}
@@ -1020,6 +1039,9 @@ fn cmd_uninstall(yes: bool) -> anyhow::Result<()> {
         if !any {
             println!("    {}", p.dim("nothing found — already clean"));
             return Ok(());
+        }
+        if island.iter().any(|c| c.exists()) {
+            println!("    {}", p.dim("+ `murmurt uninstall`: waybar/hyprland/swaync configs restored from backup"));
         }
         if !std::io::stdin().is_terminal() {
             anyhow::bail!("not a tty — re-run with --yes to confirm removal");

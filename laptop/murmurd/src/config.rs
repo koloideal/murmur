@@ -196,7 +196,10 @@ pub fn init(args: &[String]) -> anyhow::Result<()> {
             Some("serverless") => murmur_proto::FamilyKind::Serverless,
             _ => anyhow::bail!("--kind must be serverful|serverless"),
         },
-        None => murmur_proto::FamilyKind::Serverful,
+        // Relay credentials only make sense with a relay — no --server
+        // means the person is founding a lan-only family.
+        None if args.iter().any(|a| a == "--server") => murmur_proto::FamilyKind::Serverful,
+        None => murmur_proto::FamilyKind::Serverless,
     };
     // The relay URL exists only in a serverful family's world.
     let server_url = match kind {
@@ -211,7 +214,7 @@ pub fn init(args: &[String]) -> anyhow::Result<()> {
     let name = flag(args, "--name")
         .map(str::to_owned)
         .map_or_else(
-            |_| prompt("device name", std::env::var("HOSTNAME").ok().as_deref()),
+            |_| prompt("device name", hostname().as_deref()),
             Ok,
         )?;
     // Credentials are relay-issued in a serverful family; a serverless
@@ -256,6 +259,15 @@ pub fn init(args: &[String]) -> anyhow::Result<()> {
         eprintln!("(unit install skipped: {e:#} — start murmurd manually)");
     }
     Ok(())
+}
+
+/// `$HOSTNAME` is rarely exported — fall back to /etc/hostname.
+pub fn hostname() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Interactive fallback for `--name`-style flags: asks on a TTY, prefilled

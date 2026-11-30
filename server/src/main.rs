@@ -412,7 +412,7 @@ enum AdminReq {
 fn admin_req(req: &AdminReq, args: &[String]) -> anyhow::Result<serde_json::Value> {
     let path = admin_sock_path(args);
     let mut stream = std::os::unix::net::UnixStream::connect(&path)
-        .with_context(|| format!("connect {} — is murmurs running?", path.display()))?;
+        .map_err(|_| anyhow::anyhow!("cannot reach the relay at {} — is murmurs running? (and are you root or in the murmur group?)", path.display()))?;
     stream.write_all(serde_json::to_string(req)?.as_bytes())?;
     stream.write_all(b"\n")?;
     let mut line = String::new();
@@ -514,7 +514,18 @@ fn admin_dispatch(shared: &Shared, req: AdminReq) -> serde_json::Value {
 // ---------- CLI ----------
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
+    // `murmurs list-devices | head` must exit quietly, not panic on EPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    if let Err(e) = real_main().await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn real_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -542,12 +553,12 @@ fn print_help(p: &Paint) {
         ],
         vec![
             String::new(),
-            d("admin talks to the live relay — no sudo"),
-            d("once you're in the murmur group."),
+            d("admin talks to the live relay — as root, or without"),
+            d("sudo once you're in the murmur group."),
         ],
     ]
     .concat();
-    banner(p, "murmur server - the murmur relay — routes ciphertext only");
+    banner(p, "murmur relay — routes ciphertext only");
     for l in &lines[1..] {
         println!("  {l}");
     }
@@ -555,21 +566,40 @@ fn print_help(p: &Paint) {
 }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let sub = args.first().filter(|a| !a.starts_with('-')).map(String::as_str);
+    // Help and version never run anything — not the relay, not install.
+    if args.iter().any(|a| a == "-h" || a == "--help") || sub == Some("help") {
+        let target = if sub == Some("help") { args.get(1).map(String::as_str) } else { sub };
+        match target {
+            Some(cmd) => match usage(cmd) {
+                Some(u) => println!("{u}"),
+                None => bail!("unknown command {cmd:?} — try `murmurs --help`"),
+            },
+            None => print_help(&Paint::new()),
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("murmurs {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // A flag in first position means "run the relay" (the systemd
     // ExecStart spells it that way); `serve` works too. Bare or a
     // subcommand word → the CLI.
-    match args.first().filter(|a| !a.starts_with('-')).map(String::as_str) {
+    match sub {
         None if args.is_empty() => {
             print_help(&Paint::new());
             Ok(())
         }
-        None => serve(&args).await,
-        Some("serve") => serve(&args[1..]).await,
-        Some("status") => status(&args),
-        Some("-h") | Some("--help") | Some("help") => {
-            print_help(&Paint::new());
-            Ok(())
+        None => {
+            check_flags("serve", &args)?;
+            serve(&args).await
         }
+        Some("serve") => {
+            check_flags("serve", &args[1..])?;
+            serve(&args[1..]).await
+        }
+        Some("status") => status(&args),
         Some("add-device") => {
             let name = flag_value(&args[1..], "--name")
                 .or_else(|| args.get(1).cloned())
@@ -656,12 +686,50 @@ fn print_help(p: &Paint) {
             }
             Ok(())
         }
-        Some("install") => install(&args[1..]),
-        Some(other) => {
-            print_help(&Paint::new());
-            bail!("unknown command {other:?}")
+        Some("install") => {
+            check_flags("install", &args[1..])?;
+            install(&args[1..])
+        }
+        Some(other) => bail!("unknown command {other:?} — try `murmurs --help`"),
+    }
+}
+
+/// Per-command usage for `murmurs CMD --help`.
+fn usage(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "serve" => "usage: murmurs serve [--addr HOST:PORT] [--family-name NAME] [--public-url URL]\n\
+                    \x20                    [--devices PATH] [--admin-sock PATH] [--admin-group GROUP]\n\
+                    run the relay in the foreground (default --addr 0.0.0.0:8770)",
+        "install" => "usage: murmurs install [--addr HOST:PORT] [--family-name NAME] [--user]\n\
+                      write the systemd unit (system-wide as root, user unit otherwise) and start it",
+        "status" => "usage: murmurs status [--admin-sock PATH]\nlive overview of the running relay",
+        "list-devices" => "usage: murmurs list-devices [--admin-sock PATH]\nfamily device table",
+        "add-device" => "usage: murmurs add-device --name NAME [--admin-sock PATH]\nregister a device, print its id + one-shot token",
+        "revoke" => "usage: murmurs revoke --id DEVICE_ID [--admin-sock PATH]\nkick a device out of the family",
+        "bootstrap-code" => "usage: murmurs bootstrap-code [--admin-sock PATH]\nthe first-device code (only while the family is empty)",
+        _ => return None,
+    })
+}
+
+/// Reject flags a command doesn't know — a typo must not silently run
+/// the relay with defaults.
+fn check_flags(cmd: &str, args: &[String]) -> anyhow::Result<()> {
+    let (valued, bare): (&[&str], &[&str]) = match cmd {
+        "serve" => (&["--addr", "--family-name", "--public-url", "--devices", "--admin-sock", "--admin-group"], &[]),
+        "install" => (&["--addr", "--family-name"], &["--user"]),
+        _ => return Ok(()),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if valued.contains(&a.as_str()) {
+            if it.next().is_none() {
+                bail!("{a} needs a value — see `murmurs {cmd} --help`");
+            }
+        } else if !bare.contains(&a.as_str()) {
+            bail!("unexpected argument {a:?} — see `murmurs {cmd} --help`");
         }
     }
+    Ok(())
 }
 
 fn status(args: &[String]) -> anyhow::Result<()> {
