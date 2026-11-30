@@ -70,10 +70,7 @@ pub fn scan(text: &str) -> Scan<'_> {
 impl<'a> Scan<'a> {
     /// Byte position right after the root object's opening brace.
     pub fn root_open(&self) -> Option<usize> {
-        self.structural
-            .first()
-            .filter(|(_, c)| *c == b'{')
-            .map(|(pos, _)| pos + 1)
+        self.structural.first().filter(|(_, c)| *c == b'{').map(|(pos, _)| pos + 1)
     }
 
     /// Does the root object have any keys? i.e. is the next structural
@@ -136,9 +133,7 @@ impl<'a> Scan<'a> {
         let colon = after.find(':')?;
         let brace_rel = after[colon..].find('{')?;
         let brace_abs = keypos + colon + brace_rel;
-        let nonempty = next_meaningful_byte(self.text, brace_abs + 1)
-            .map(|(_, c)| c != b'}')
-            .unwrap_or(false);
+        let nonempty = next_meaningful_byte(self.text, brace_abs + 1).map(|(_, c)| c != b'}').unwrap_or(false);
         Some((brace_abs + 1, nonempty))
     }
 
@@ -152,13 +147,40 @@ impl<'a> Scan<'a> {
         self.matching_close(brace_abs, b'}')
     }
 
+    /// `(open, close)` byte positions of every object directly inside a
+    /// root array — waybar's multi-bar config form.
+    pub fn root_array_objects(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if !matches!(self.structural.first(), Some((_, b'['))) {
+            return out;
+        }
+        let mut depth = 0i32;
+        let mut start = None;
+        for &(pos, c) in &self.structural {
+            match c {
+                b'[' | b'{' => {
+                    depth += 1;
+                    if depth == 2 && c == b'{' {
+                        start = Some(pos);
+                    }
+                }
+                b']' | b'}' => {
+                    if depth == 2 && c == b'}' {
+                        if let Some(s) = start.take() {
+                            out.push((s, pos));
+                        }
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Position of the root object's closing brace.
     pub fn root_close(&self) -> Option<usize> {
-        let (open, _) = self
-            .structural
-            .first()
-            .filter(|(_, c)| *c == b'{')
-            .copied()?;
+        let (open, _) = self.structural.first().filter(|(_, c)| *c == b'{').copied()?;
         self.matching_close(open, b'}')
     }
 
@@ -329,6 +351,44 @@ pub fn insert_at(text: &str, pos: usize, fragment: &str) -> String {
     out.push_str(fragment);
     out.push_str(&text[pos..]);
     out
+}
+
+/// End offset of the last code byte (outside comments, not
+/// whitespace) in `text[..end]` — where a separator after the previous
+/// value must go so it can never land inside a trailing comment.
+pub fn code_end(text: &str, end: usize) -> usize {
+    let bytes = &text.as_bytes()[..end];
+    let (mut i, mut last) = (0, 0);
+    let (mut in_str, mut line, mut block) = (false, false, false);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if line {
+            line = c != b'\n';
+        } else if block {
+            if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block = false;
+                i += 1;
+            }
+        } else if in_str {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            last = i + 1;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            line = true;
+            i += 1;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block = true;
+            i += 1;
+        } else if !c.is_ascii_whitespace() {
+            in_str = c == b'"';
+            last = i + 1;
+        }
+        i += 1;
+    }
+    last.min(end)
 }
 
 /// Replace `text[start..end]` with `fragment` — the positional mergers
