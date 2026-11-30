@@ -85,8 +85,25 @@ fn font_dir() -> PathBuf {
 /// D-Bus `Exec=` lines get no shell or variable expansion — the
 /// absolute script path is rendered in at install time.
 pub(crate) fn dbus_service_text() -> String {
-    let bin = home().join(".local/bin");
-    String::from_utf8_lossy(DBUS_SERVICE).replace("@BIN@", &bin.to_string_lossy())
+    let player = home().join(".local/bin/murmur-player.py");
+    String::from_utf8_lossy(DBUS_SERVICE).replace("@BIN@/murmur-player.py", &dbus_exec_arg(&player.to_string_lossy()))
+}
+
+/// dbus-daemon splits `Exec=` with shell quoting rules: a path with
+/// spaces (or other shell-special bytes) must be double-quoted.
+fn dbus_exec_arg(arg: &str) -> String {
+    if arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+,@%:".contains(&b)) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in arg.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// Write via a sibling temp file and rename. Truncating in place breaks
@@ -158,7 +175,10 @@ fn check_markers(content: &str, syntax: &str) -> Result<()> {
     Ok(())
 }
 
+static MARKER_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn report_markers(path: &Path, e: &anyhow::Error) {
+    MARKER_ERRORS.store(true, std::sync::atomic::Ordering::Relaxed);
     println!("  ERROR: {}: {e:#}", path.display());
     println!("         left untouched — fix the murmur island markers by hand and re-run");
 }
@@ -344,12 +364,13 @@ fn merge_modules_array(content: &str) -> String {
             // comma that used to separate it from the previous module.
             // Reuse it — emitting another one makes `prev,,` and the
             // validator correctly refuses to touch the user's config.
-            let already_comma = content[..pos].trim_end().ends_with(',');
-            let comma = if nonempty && !already_comma { "," } else { "" };
-            let frag = format!(
-                "{comma}\n        // >>> murmur island\n        \"group/murmur\"\n        // <<< murmur island\n    "
-            );
-            crate::jsonc::replace_range(content, pos, close, &frag)
+            // the comma goes right after the last element — never into a
+            // `// comment` that may trail it on the same line
+            let code_end = crate::jsonc::code_end(content, pos);
+            let already_comma = content[..code_end].ends_with(',');
+            let frag = "\n        // >>> murmur island\n        \"group/murmur\"\n        // <<< murmur island\n    ";
+            let out = crate::jsonc::replace_range(content, pos, close, frag);
+            if nonempty && !already_comma { crate::jsonc::insert_at(&out, code_end, ",") } else { out }
         }
         None => {
             say!("  warn: no \"modules-left\" array found — add \"group/murmur\" to your modules manually");
@@ -392,9 +413,10 @@ fn merge_module_defs(content: &str) -> String {
     frag.push_str("    // <<< murmur island\n");
     let mut pos = pos;
     let rest = &content[pos..];
-    if rest.starts_with('\n') {
-        pos += 1; // insert after the newline, at the next line's start
-    } else if !rest.trim_start_matches([' ', '\t']).starts_with('\n') && !rest.trim().is_empty() {
+    let trailing_ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    if rest[trailing_ws..].starts_with('\n') {
+        pos += trailing_ws + 1; // insert after the newline, at the next line's start
+    } else if !rest.trim().is_empty() {
         frag.insert(0, '\n'); // brace shares its line with content
     }
     crate::jsonc::insert_at(content, pos, &frag)
@@ -783,10 +805,12 @@ fn merge_swaync() -> Result<()> {
     if !config.exists() {
         write_file(&config, SWAYNC_CONFIG.as_bytes(), false)?;
     } else {
+        // back up even when nothing changes: uninstall only deletes or
+        // strips a config it can't prove predates the install
+        backup_once(&config)?;
         let content = fs::read_to_string(&config)?;
         match merge_swaync_config(&content) {
             Ok((merged, changed)) if changed => {
-                backup_once(&config)?;
                 write_config(&config, &merged)?;
                 println!("  merged murmur visibility rules into {}", config.display());
             }
@@ -851,6 +875,9 @@ pub fn install(no_merge: bool, waybar_config: Option<String>) -> Result<()> {
         }
         if !failed.is_empty() {
             bail!("config merge failed for: {}", failed.join(", "));
+        }
+        if MARKER_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("some configs were left untouched because of broken murmur island markers (see above)");
         }
     }
     println!("\ndone. restart waybar / reload hyprland to pick everything up.");
@@ -1029,6 +1056,9 @@ pub fn uninstall(waybar_config: Option<String>) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .status();
     uninstall_swaync()?;
+    if MARKER_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("some configs still carry murmur blocks because of broken markers (see above)");
+    }
     println!(
         "\ndone. restart swaync if it is running. murmurt itself is still in ~/.local/bin — delete it manually if you want it gone."
     );
@@ -1275,5 +1305,30 @@ mod tests {
         let (out, _) = merge_swaync_config(input).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(v["notification-visibility"]["murmur-mirror"].is_object(), "{out}");
+    }
+
+    #[test]
+    fn trailing_comment_in_a_later_bar_keeps_the_comma_outside_it() {
+        let cfg = "[\n  { \"modules-left\": [\"clock\"] },\n  { \"modules-left\": [\n    \"clock\" // time\n  ] }\n]\n";
+        let out = merge_waybar_config(cfg).unwrap();
+        assert!(crate::jsonc::valid_jsonc(&out), "invalid: {out}");
+        assert!(out.contains("\"clock\", // time"), "{out}");
+        assert_eq!(out.matches("\"group/murmur\"\n").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn spaces_after_root_brace_keep_markers_on_their_own_lines() {
+        let cfg = "{   \n  \"modules-left\": [\"clock\"]\n}\n";
+        let out = merge_waybar_config(cfg).unwrap();
+        assert!(crate::jsonc::valid_jsonc(&out), "invalid: {out}");
+        assert!(super::check_markers(&out, "//").is_ok(), "{out}");
+        assert_eq!(merge_waybar_config(&out).unwrap(), out);
+        assert_eq!(strip_block(&out, "//").unwrap().matches("murmur").count(), 0, "{out}");
+    }
+
+    #[test]
+    fn dbus_exec_quotes_paths_with_spaces() {
+        assert_eq!(super::dbus_exec_arg("/home/a/.local/bin/p.py"), "/home/a/.local/bin/p.py");
+        assert_eq!(super::dbus_exec_arg("/home/a b/$x.py"), "\"/home/a b/\\$x.py\"");
     }
 }

@@ -353,6 +353,44 @@ pub fn insert_at(text: &str, pos: usize, fragment: &str) -> String {
     out
 }
 
+/// End offset of the last code byte (outside comments, not
+/// whitespace) in `text[..end]` — where a separator after the previous
+/// value must go so it can never land inside a trailing comment.
+pub fn code_end(text: &str, end: usize) -> usize {
+    let bytes = &text.as_bytes()[..end];
+    let (mut i, mut last) = (0, 0);
+    let (mut in_str, mut line, mut block) = (false, false, false);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if line {
+            line = c != b'\n';
+        } else if block {
+            if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block = false;
+                i += 1;
+            }
+        } else if in_str {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            last = i + 1;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            line = true;
+            i += 1;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block = true;
+            i += 1;
+        } else if !c.is_ascii_whitespace() {
+            in_str = c == b'"';
+            last = i + 1;
+        }
+        i += 1;
+    }
+    last.min(end)
+}
+
 /// Replace `text[start..end]` with `fragment` — the positional mergers
 /// use this when they intentionally collapse whitespace before a close
 /// brace instead of accreting one blank line per reinstall.
