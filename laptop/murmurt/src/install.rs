@@ -805,10 +805,14 @@ fn merge_swaync() -> Result<()> {
     if !config.exists() {
         write_file(&config, SWAYNC_CONFIG.as_bytes(), false)?;
     } else {
-        // back up even when nothing changes: uninstall only deletes or
-        // strips a config it can't prove predates the install
-        backup_once(&config)?;
         let content = fs::read_to_string(&config)?;
+        // back up even when nothing changes: uninstall only deletes or
+        // strips a config it can't prove predates the install. The
+        // verbatim reference is murmur's own file (a previous install
+        // wrote it) — backing it up would make uninstall restore it.
+        if content.trim() != SWAYNC_CONFIG.trim() {
+            backup_once(&config)?;
+        }
         match merge_swaync_config(&content) {
             Ok((merged, changed)) if changed => {
                 write_config(&config, &merged)?;
