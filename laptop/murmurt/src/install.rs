@@ -179,7 +179,7 @@ static MARKER_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 fn report_markers(path: &Path, e: &anyhow::Error) {
     MARKER_ERRORS.store(true, std::sync::atomic::Ordering::Relaxed);
-    println!("  ERROR: {}: {e:#}", path.display());
+    println!("  error: {}: {e:#}", path.display());
     println!("         left untouched — fix the murmur island markers by hand and re-run");
 }
 
@@ -448,10 +448,28 @@ fn merge_waybar_config(content: &str) -> Result<String> {
     Ok(out)
 }
 
+const CSS_SEED_MARK: &str = "/* created by murmurt install; murmurt uninstall removes it */";
+const CSS_SYSTEM_IMPORT: &str = "@import url(\"/etc/xdg/waybar/style.css\");";
+
+/// Starting content for a waybar style.css that install creates itself.
+fn waybar_css_seed() -> String {
+    let mut seed = format!("{CSS_SEED_MARK}\n");
+    if Path::new("/etc/xdg/waybar/style.css").exists() {
+        seed += CSS_SYSTEM_IMPORT;
+        seed.push('\n');
+    }
+    seed
+}
+
+/// True only for a stylesheet install created that holds nothing else.
+fn is_css_seed(content: &str) -> bool {
+    content.trim().strip_prefix(CSS_SEED_MARK).is_some_and(|rest| matches!(rest.trim(), "" | CSS_SYSTEM_IMPORT))
+}
+
 fn merge_waybar(over: &Option<String>) -> Result<()> {
     let cfgs = waybar_configs(over);
     if cfgs.is_empty() {
-        println!("  warn: no waybar config found — skipping merge, see contrib/waybar-island/");
+        println!("  warn: no waybar config found — skipping merge (point at one with --waybar-config PATH)");
         return Ok(());
     }
     for cfg in &cfgs {
@@ -465,8 +483,8 @@ fn merge_waybar(over: &Option<String>) -> Result<()> {
                     write_config(cfg, &merged)?;
                     println!("  merged module defs + group/murmur into {}", cfg.display());
                 } else {
-                    println!("  ERROR: merged config would be invalid jsonc — left {} untouched", cfg.display());
-                    println!("         merge manually from contrib/waybar-island/waybar.modules.jsonc");
+                    println!("  error: merged config would be invalid jsonc — left {} untouched", cfg.display());
+                    println!("         merge manually from https://github.com/koloideal/murmur/tree/main/contrib/waybar-island/waybar.modules.jsonc");
                 }
             }
             Ok(_) => {}
@@ -489,7 +507,11 @@ fn merge_waybar(over: &Option<String>) -> Result<()> {
                 }
             }
         } else {
-            println!("  note: {} not found — copy contrib/waybar-island/waybar.style.css manually", css.display());
+            // No user stylesheet: waybar falls back to the system one, so
+            // import it to keep the rest of the bar looking the same.
+            let created = merge_block(&waybar_css_seed(), &waybar_style_body(), "css")?;
+            write_config(&css, &created)?;
+            println!("  wrote {} (island styles on top of the system stylesheet)", css.display());
         }
     }
     Ok(())
@@ -819,7 +841,7 @@ fn merge_swaync() -> Result<()> {
                 println!("  merged murmur visibility rules into {}", config.display());
             }
             Ok(_) => println!("  {} already has the murmur visibility rules", config.display()),
-            Err(e) => println!("  note: {e:#} — add the rules manually from assets/swaync/config.reference.json"),
+            Err(e) => println!("  note: {e:#} — add the rules manually from https://github.com/koloideal/murmur/tree/main/contrib/waybar-island/swaync.config.reference.json"),
         }
     }
     Ok(())
@@ -873,7 +895,7 @@ pub fn install(no_merge: bool, waybar_config: Option<String>) -> Result<()> {
             [("waybar", merge_waybar(&waybar_config)), ("hyprland", merge_hyprland()), ("swaync", merge_swaync())]
         {
             if let Err(e) = res {
-                println!("  ERROR: {what}: {e:#}");
+                println!("  error: {what}: {e:#}");
                 failed.push(what);
             }
         }
@@ -1035,6 +1057,11 @@ pub fn uninstall(waybar_config: Option<String>) -> Result<()> {
         let css = cfg.with_file_name("style.css");
         if css.exists() {
             unmerge_file(&css, |base| merge_block(base, &waybar_style_body(), "css").ok(), |c| strip_block(c, "css"))?;
+            // install created it from scratch — nothing of the user's left
+            if fs::read_to_string(&css).is_ok_and(|c| is_css_seed(&c)) {
+                fs::remove_file(&css)?;
+                println!("  removed {}", css.display());
+            }
         }
     }
     for (path, block, syntax, _, _) in hyprland_targets() {

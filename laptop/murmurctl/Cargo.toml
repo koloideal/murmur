@@ -6,6 +6,7 @@ license.workspace = true
 description = "murmur laptop CLI: pair, status, devices, revoke, send"
 
 [dependencies]
+libc = "0.2"
 serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true

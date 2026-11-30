@@ -64,32 +64,68 @@ fn distro() -> String {
     "unknown".into()
 }
 
+/// Distro family from os-release: ID, then ID_LIKE.
+fn family(distro: &str) -> &'static str {
+    let like = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|o| o.lines().find_map(|l| l.strip_prefix("ID_LIKE=").map(|v| v.trim_matches('"').to_owned())))
+        .unwrap_or_default();
+    let ids: Vec<&str> = std::iter::once(distro).chain(like.split_whitespace()).collect();
+    for id in ids {
+        match id {
+            "arch" | "cachyos" | "manjaro" | "endeavouros" => return "arch",
+            "debian" | "ubuntu" | "pop" | "linuxmint" => return "debian",
+            "fedora" | "rhel" => return "fedora",
+            _ => {}
+        }
+    }
+    "other"
+}
+
+/// Package names for one missing item, per distro family.
+fn packages(family: &str, item: &str) -> Option<&'static str> {
+    let key = [
+        "waybar", "hyprctl", "python3", "python-gi", "python-atspi", "python-PIL", "python-cairo", "playerctl",
+        "wl-copy", "grim", "fc-cache", "font: JetBrainsMono",
+    ]
+    .into_iter()
+    .find(|k| item.starts_with(k))?;
+    Some(match (key, family) {
+        ("waybar", _) => "waybar",
+        ("hyprctl", _) => "hyprland",
+        ("python3", "arch") => "python",
+        ("python3", _) => "python3",
+        ("python-gi", "arch") => "python-gobject gtk4",
+        ("python-gi", "debian") => "python3-gi gir1.2-gtk-4.0",
+        ("python-gi", "fedora") => "python3-gobject gtk4",
+        ("python-atspi", "arch") => "python-atspi",
+        ("python-atspi", "debian") => "gir1.2-atspi-2.0",
+        ("python-atspi", "fedora") => "at-spi2-core",
+        ("python-PIL", "arch") => "python-pillow",
+        ("python-PIL", "debian") => "python3-pil",
+        ("python-PIL", _) => "python3-pillow",
+        ("python-cairo", "arch") => "python-cairo",
+        ("python-cairo", "debian") => "python3-cairo",
+        ("python-cairo", _) => "python3-cairo",
+        ("playerctl", _) => "playerctl",
+        ("wl-copy", _) => "wl-clipboard",
+        ("grim", _) => "grim",
+        ("fc-cache", _) => "fontconfig",
+        ("font: JetBrainsMono", "arch") => "ttf-jetbrains-mono-nerd",
+        ("font: JetBrainsMono", "debian") => "fonts-jetbrains-mono",
+        ("font: JetBrainsMono", "fedora") => "jetbrains-mono-fonts",
+        _ => return None,
+    })
+}
+
 /// Package install hint for the missing items, per distro family.
 fn install_hint(distro: &str, missing: &[String]) -> Option<String> {
-    // names follow arch, then get mapped for debian/fedora only loosely —
-    // the point is a starting command, not a package-database clone.
+    let fam = family(distro);
     let mut pkgs: Vec<&str> = Vec::new();
     for m in missing {
-        let pkg = match m.as_str() {
-            s if s.starts_with("waybar") => Some("waybar"),
-            s if s.starts_with("hyprctl") => Some("hyprland"),
-            s if s.starts_with("python3") => Some("python"),
-            s if s.starts_with("python-gi") => Some("python-gobject gtk4"),
-            s if s.starts_with("python-atspi") => Some("python-atspi"),
-            s if s.starts_with("python-PIL") => Some("python-pillow"),
-            s if s.starts_with("python-cairo") => Some("python-cairo"),
-            s if s.starts_with("playerctl") => Some("playerctl"),
-            s if s.starts_with("wl-copy") => Some("wl-clipboard"),
-            s if s.starts_with("grim") => Some("grim"),
-            s if s.starts_with("fc-cache") => Some("fontconfig"),
-            s if s.starts_with("font: JetBrainsMono") => Some("ttf-jetbrains-mono-nerd"),
-            _ => None,
-        };
-        if let Some(pkg) = pkg {
-            for p in pkg.split(' ') {
-                if !pkgs.contains(&p) {
-                    pkgs.push(p);
-                }
+        for p in packages(fam, m).into_iter().flat_map(|p| p.split(' ')) {
+            if !pkgs.contains(&p) {
+                pkgs.push(p);
             }
         }
     }
@@ -97,9 +133,9 @@ fn install_hint(distro: &str, missing: &[String]) -> Option<String> {
         return None;
     }
     let joined = pkgs.join(" ");
-    Some(match distro {
-        "arch" | "cachyos" | "manjaro" | "endeavouros" => format!("sudo pacman -S {joined}"),
-        "debian" | "ubuntu" | "pop" => format!("sudo apt install {joined}"),
+    Some(match fam {
+        "arch" => format!("sudo pacman -S --needed {joined}"),
+        "debian" => format!("sudo apt install {joined}"),
         "fedora" => format!("sudo dnf install {joined}"),
         _ => format!("install with your package manager: {joined}"),
     })

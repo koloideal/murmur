@@ -5,6 +5,7 @@
 #   ... | sh -s -- --server wss://relay.example --code ABCD-EFGH
 # or found a serverless (lan-only, no relay) family on this machine:
 #   ... | sh -s -- --serverless --name my-laptop
+# all flags: ... | sh -s -- --help
 #
 # Downloads murmurd + murmurctl from the latest release into ~/.local/bin,
 # offers to put it on PATH, registers the systemd user unit, then offers
@@ -83,6 +84,67 @@ dl_cached() {
 # while `true` just returns non-zero. 2>/dev/null first so the error is muted
 have_tty() { true 2>/dev/null < /dev/tty; }
 
+usage() {
+    cat <<'EOF'
+usage: install-client.sh [--server URL|IP[:PORT]] [--code INVITE|XXXX-XXXX] [--name NAME]
+       install-client.sh --serverless [--name NAME] [--family NAME]
+
+  --server URL     relay (wss://DOMAIN) or the inviter's ip[:port]
+  --code CODE      invite string or XXXX-XXXX code from `murmurctl invite`
+  --name NAME      this device's name (default: hostname)
+  --serverless     found a lan-only family here instead of joining one
+  --family NAME    family name for --serverless
+  --yes, -y        without a tty: allow PATH / .zshrc edits
+  --help, -h       this text
+
+env: MURMUR_BIN_SRC=DIR  install from a local build   BIN_DIR=DIR  target dir
+EOF
+}
+
+# validate flags up front — a typo must fail here, not halfway through
+YES=""
+_need=""
+for _a in "$@"; do
+    if [ -n "$_need" ]; then
+        case "$_a" in -*) usage >&2; die "$_need needs a value" ;; esac
+        _need=""; continue
+    fi
+    case "$_a" in
+        -h|--help) usage; exit 0 ;;
+        --server|--code|--name|--family) _need=$_a ;;
+        --serverless) ;;
+        --yes|-y) YES=yes ;;
+        *) usage >&2; die "unknown flag: $_a" ;;
+    esac
+done
+[ -z "$_need" ] || { usage >&2; die "$_need needs a value"; }
+# --yes is ours alone: drop it so `--yes` by itself still means "no pairing args"
+_n=$#
+for _a in "$@"; do
+    case "$_a" in --yes|-y) ;; *) set -- "$@" "$_a" ;; esac
+done
+shift "$_n"
+
+# rc_ok PROMPT — shell rc edits: asked on a tty, need --yes without one
+rc_ok() {
+    if have_tty; then askyn y "$1"; return; fi
+    [ -n "$YES" ]
+}
+
+# runs_here TOOL — the binary actually executes (glibc, arch)
+runs_here() {
+    _err=$("$BIN/$1" --help 2>&1 >/dev/null) && return 0
+    if printf '%s' "$_err" | grep -q 'GLIBC'; then
+        warn "$1 needs a newer glibc than this system has ($(ldd --version 2>/dev/null | head -1))"
+    else
+        warn "$1 does not run here: $(printf '%s' "$_err" | head -1)"
+    fi
+    warn "build from source instead:"
+    warn "  cargo build --release --manifest-path laptop/Cargo.toml"
+    warn "  MURMUR_BIN_SRC=laptop/target/release sh install-client.sh"
+    return 1
+}
+
 v_url() {
     [ -z "$1" ] && return 0
     case "$1" in
@@ -158,6 +220,7 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 if ! have_tty; then
     warn "no tty — questions use their defaults; nothing gets paired"
+    if [ -z "$YES" ]; then warn "shell rc files stay untouched (pass --yes to allow PATH edits)"; fi
     warn "to pair non-interactively: ... | sh -s -- --server wss://HOST --code XXXX-XXXX"
     printf '\n' >&2
 fi
@@ -173,43 +236,57 @@ if [ -n "$SRC" ]; then
     for tool in murmurd murmurctl; do
         step "$tool binary — local build"
         [ -x "$SRC/$tool" ] || die "$SRC/$tool not found — build first: cargo build --release --manifest-path laptop/Cargo.toml"
-        install -m 755 "$SRC/$tool" "$BIN/$tool"
+        install -m 755 "$SRC/$tool" "$BIN/$tool" || die "cannot write $BIN/$tool"
         ok "$BIN/$tool"
     done
 else
     for tool in murmurd murmurctl; do
         step "$tool binary"
-        dl_cached "https://github.com/$REPO/releases/latest/download/$tool-$TARGET" "$BIN/$tool"
+        _url="https://github.com/$REPO/releases/latest/download/$tool-$TARGET"
+        dl_cached "$_url" "$BIN/$tool" || \
+            die "download failed: $_url — check the network, or install a local build with MURMUR_BIN_SRC=DIR"
     done
 fi
+for tool in murmurd murmurctl; do runs_here "$tool" || die "$tool can't run on this system"; done
 
 # ---- shell completions — every binary prints its own via `completions`
 _zfunc="$HOME/.zfunc"
 _bashcomp="$HOME/.local/share/bash-completion/completions"
 _fishcomp="$HOME/.config/fish/completions"
 
+_comp_ok="" _comp_fail=""
+_comp() { # _comp TOOL SHELL DEST — record what actually got generated
+    if "$BIN/$1" completions "$2" > "$3" 2>/dev/null && [ -s "$3" ]; then
+        case " $_comp_ok " in *" $2 "*) ;; *) _comp_ok="$_comp_ok $2" ;; esac
+    else
+        rm -f "$3"; _comp_fail="$_comp_fail $1/$2"
+    fi
+}
 completions_for() { # completions_for TOOL
     [ -x "$BIN/$1" ] || return 0
     if [ -f "$HOME/.zshrc" ]; then
         mkdir -p "$_zfunc"
-        "$BIN/$1" completions zsh > "$_zfunc/_$1" 2>/dev/null || rm -f "$_zfunc/_$1"
+        _comp "$1" zsh "$_zfunc/_$1"
     fi
     mkdir -p "$_bashcomp" "$_fishcomp"
-    "$BIN/$1" completions bash > "$_bashcomp/$1" 2>/dev/null || rm -f "$_bashcomp/$1"
-    "$BIN/$1" completions fish > "$_fishcomp/$1.fish" 2>/dev/null || rm -f "$_fishcomp/$1.fish"
+    _comp "$1" bash "$_bashcomp/$1"
+    _comp "$1" fish "$_fishcomp/$1.fish"
 }
 
 step "shell completions"
 for tool in murmurd murmurctl; do completions_for "$tool"; done
-ok "bash + fish completions installed"
+if [ -n "$_comp_ok" ]; then ok "completions:$_comp_ok"; fi
+if [ -n "$_comp_fail" ]; then warn "completions failed for:$_comp_fail"; fi
 if [ -f "$HOME/.zshrc" ]; then
     if grep -q "zfunc" "$HOME/.zshrc" 2>/dev/null; then
         ok "zsh completions → $_zfunc (already in fpath)"
-    elif askyn y "zsh: add ~/.zfunc to fpath in .zshrc for completions?"; then
+    elif rc_ok "zsh: add ~/.zfunc to fpath in .zshrc for completions?"; then
         # fpath must be set BEFORE compinit runs — a trailing fpath+= alone
         # does nothing, so append compinit too (running it twice is harmless)
         printf '\n# murmur completions\nfpath+=~/.zfunc\nautoload -Uz compinit && compinit\n' >> "$HOME/.zshrc"
         ok "fpath + compinit updated — open a new shell"
+    else
+        warn "zsh completions need: fpath+=~/.zfunc (before compinit in .zshrc)"
     fi
 fi
 
@@ -217,7 +294,8 @@ fi
 case ":$PATH:" in
     *":$BIN:"*) : ;;
     *)
-        if askyn y "add $BIN to PATH in your shell rc files?"; then
+        step "PATH"
+        if rc_ok "add $BIN to PATH in your shell rc files?"; then
             line="export PATH=\"$BIN:\$PATH\"  # murmur"
             added=""
             # .bash_profile shadows .profile for login shells — write both
@@ -244,16 +322,17 @@ case ":$PATH:" in
             fi
             warn "open a new shell or run now: export PATH=\"$BIN:\$PATH\""
         else
-            warn "skipped — call the binaries by full path or add $BIN to PATH yourself"
+            warn "skipped — add it yourself: export PATH=\"$BIN:\$PATH\""
         fi ;;
 esac
 
 # ---- systemd user unit (starts with the graphical session)
 step "systemd user unit"
-if "$BIN/murmurd" install >/dev/null 2>&1; then
+if _out=$("$BIN/murmurd" install 2>&1); then
     ok "murmurd.service — starts with your session"
 else
-    warn "unit install failed — the daemon can still run bare: murmurd"
+    warn "unit install failed: $(printf '%s' "$_out" | tail -1)"
+    warn "retry inside your graphical session: murmurd install — or run it bare: murmurd run"
 fi
 
 # ---- firewall: LAN discovery, links and pairing all need inbound —
@@ -263,6 +342,7 @@ if systemctl is-active --quiet ufw 2>/dev/null; then FW=ufw
 elif systemctl is-active --quiet firewalld 2>/dev/null; then FW=firewalld
 fi
 if [ -n "$FW" ]; then
+    step "firewall ($FW)"
     if have_tty && askyn y "$FW is active — open murmur's lan ports (17893/udp + 17894-17895/tcp)?"; then
         case "$FW" in
             ufw)
@@ -281,7 +361,10 @@ if [ -n "$FW" ]; then
     else
         warn "skipped — nothing can reach this machine on the lan:"
         warn "no phone links, no discovery, serverless pairing hangs (udp 17893 dropped)"
-        warn "fix later: ${B}sudo $FW allow 17893/udp && sudo $FW allow 17894:17895/tcp${R0}"
+        case "$FW" in
+            ufw) warn "fix later: ${B}sudo ufw allow 17893/udp && sudo ufw allow 17894:17895/tcp${R0}" ;;
+            firewalld) warn "fix later: ${B}sudo firewall-cmd --permanent --add-port=17893/udp --add-port=17894-17895/tcp && sudo firewall-cmd --reload${R0}" ;;
+        esac
     fi
 fi
 
@@ -301,7 +384,7 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
                 warn "$SRC/murmurt not found — skipping island"
             fi
         elif dl_cached "https://github.com/$REPO/releases/latest/download/murmurt-$TARGET" "$BIN/murmurt"; then
-            _murt=yes
+            if runs_here murmurt; then _murt=yes; else warn "skipping island"; fi
         else
             # murmurt is optional — a missing/404 release asset must not kill
             # the install before the pairing prompts below
@@ -416,6 +499,9 @@ if [ $# -gt 0 ]; then
         post_pair "you founded a family"
         exit 0
     fi
+    step "pairing"
+    case " $* " in *" --code "*) ;; *) die "joining needs --code (or --serverless to found a family) — see --help" ;; esac
+    case " $* " in *" --family "*) die "--family only goes with --serverless" ;; esac
     # sanity-check pair args before they hit murmurd
     prev=""
     for a in "$@"; do
@@ -447,6 +533,7 @@ fi
 # (serverless — the LAN beacon finds the inviter).
 # Already paired? The whole handshake would finish just for provision()
 # to refuse overwriting an existing family — skip straight to running.
+step "pairing"
 if [ -f "$HOME/.config/murmur/config.toml" ]; then
     ok "already in a family (config.toml exists) — skipping pair"
     post_pair

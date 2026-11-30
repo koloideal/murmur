@@ -6,6 +6,7 @@ license.workspace = true
 description = "murmur laptop daemon: notifications, MPRIS, clipboard, presence"
 
 [dependencies]
+libc = "0.2"
 murmur-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true

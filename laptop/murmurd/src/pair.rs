@@ -541,6 +541,13 @@ pub async fn join(code: &str, name: &str, server: Option<&str>) -> anyhow::Resul
             // Not a bundle — the typeable XXXX-XXXX form. With --server
             // it's a relay-family join; bare, it means "find the inviter
             // on the LAN" — the serverless short-code path.
+            let norm: String = code.trim().chars().filter(|c| *c != '-').collect();
+            if norm.len() != 8 || !norm.chars().all(|c| c.is_ascii_alphanumeric()) {
+                bail!(
+                    "{code:?} is neither an invite string nor a XXXX-XXXX code — \
+                     copy it again from `murmurctl invite` on a family member"
+                );
+            }
             let session = DeviceId::from_code(code.trim());
             let Some(server_url) = server.map(str::to_owned) else {
                 return join_lan_code(session, name).await;

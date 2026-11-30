@@ -47,6 +47,6 @@ fn run(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
         .args(args)
         .status()
         .with_context(|| format!("spawn {cmd}"))?;
-    anyhow::ensure!(status.success(), "{cmd} {} exited {status}", args.join(" "));
+    anyhow::ensure!(status.success(), "`{cmd} {}` failed ({status})", args.join(" "));
     Ok(())
 }
