@@ -58,7 +58,7 @@ if [ -t 1 ]; then
     C_AC=$(printf '\033[38;5;141m') C_CY=$(printf '\033[36m')
     C_GR=$(printf '\033[32m') C_YL=$(printf '\033[33m') C_RD=$(printf '\033[31m')
 else
-    B= D2= R0= C_AC= C_CY= C_GR= C_YL= C_RD=
+    B='' D2='' R0='' C_AC='' C_CY='' C_GR='' C_YL='' C_RD=''
 fi
 
 step() { printf '\n%s  ›%s %s\n' "$C_AC$B" "$R0" "$*"; }
@@ -182,6 +182,7 @@ fw_open() {
         if ufw status 2>/dev/null | grep -q "^$port/tcp"; then
             ok "ufw: $port/tcp already open"
         else
+            # shellcheck disable=SC2015 # ok() never fails, so || only catches the rule
             ufw allow "$port/tcp" >/dev/null && ok "ufw: $port/tcp allowed" || \
                 warn "ufw allow $port/tcp failed"
         fi
@@ -189,6 +190,7 @@ fw_open() {
         if firewall-cmd --query-port="$port/tcp" >/dev/null 2>&1; then
             ok "firewalld: $port/tcp already open"
         else
+            # shellcheck disable=SC2015 # ok() never fails, so || only catches the rule
             firewall-cmd --permanent --add-port="$port/tcp" >/dev/null && \
                 firewall-cmd --reload >/dev/null && ok "firewalld: $port/tcp allowed" || \
                 warn "firewalld rule for $port/tcp failed"

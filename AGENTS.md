@@ -29,3 +29,9 @@ wire-level TCP+WS. Android: `cd mobile && ./gradlew testDebugUnitTest`.
 `systemctl --user restart murmurd` after rebuilding `laptop/target/debug/murmurd`.
 murmurctl exit codes: 0 ok · 2 daemon down · 3 daemon-reported failure ·
 4 target unreachable — scripts branch on these, not on prose.
+
+## Verify shell
+
+`git ls-files -z '*.sh' | xargs -0 shellcheck` must stay clean — CI runs it on
+every PR (`.github/workflows/shellcheck.yml`). Silence a deliberate pattern
+inline with `# shellcheck disable=SCxxxx # why`, not with a global rc.

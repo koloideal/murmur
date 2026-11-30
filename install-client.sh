@@ -25,7 +25,7 @@ if [ -t 1 ]; then
     C_AC=$(printf '\033[38;5;141m') C_CY=$(printf '\033[36m')
     C_GR=$(printf '\033[32m') C_YL=$(printf '\033[33m') C_RD=$(printf '\033[31m')
 else
-    B= D2= R0= C_AC= C_CY= C_GR= C_YL= C_RD=
+    B='' D2='' R0='' C_AC='' C_CY='' C_GR='' C_YL='' C_RD=''
 fi
 
 step() { printf '\n%s  ›%s %s\n' "$C_AC$B" "$R0" "$*"; }
@@ -346,12 +346,14 @@ if [ -n "$FW" ]; then
     if have_tty && askyn y "$FW is active — open murmur's lan ports (17893/udp + 17894-17895/tcp)?"; then
         case "$FW" in
             ufw)
+                # shellcheck disable=SC2015 # ok() never fails, so || only catches the rule
                 sudo ufw allow 17893/udp comment 'murmur lan discovery' \
                     && sudo ufw allow 17894/tcp comment 'murmur lan link' \
                     && sudo ufw allow 17895/tcp comment 'murmur pairing' \
                     && ok "ufw: murmur ports open" \
                     || warn "ufw rules failed — open 17893/udp + 17894-17895/tcp manually" ;;
             firewalld)
+                # shellcheck disable=SC2015 # ok() never fails, so || only catches the rule
                 sudo firewall-cmd --permanent --add-port=17893/udp \
                     --add-port=17894/tcp --add-port=17895/tcp \
                     && sudo firewall-cmd --reload \
@@ -430,6 +432,7 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
                 pkill -x waybar 2>/dev/null || true
                 sleep 1
                 if [ -n "$_wb_args" ]; then
+                    # shellcheck disable=SC2086 # word-split on purpose: replay the original argv
                     setsid nohup $_wb_args >/dev/null 2>&1 &
                     ok "waybar restarted — fresh fonts picked up"
                 fi
@@ -443,6 +446,7 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
                 SWAYNC_ARGS=$(ps -o args= -C swaync | head -1)
                 pkill -x swaync
                 sleep 1
+                # shellcheck disable=SC2086 # word-split on purpose: replay the original argv
                 setsid nohup $SWAYNC_ARGS >/dev/null 2>&1 &
             fi
             box "${B}island installed${R0}" \
@@ -564,7 +568,7 @@ if have_tty && askyn y "got an invite or code from your family? (murmurctl invit
     if [ -n "$CODE" ]; then
         # case-normalize for the short-code shape check — the value
         # itself goes to murmurd untouched
-        _cu=$(printf '%s' "$CODE" | tr 'a-z' 'A-Z')
+        _cu=$(printf '%s' "$CODE" | tr '[:lower:]' '[:upper:]')
         case "$_cu" in
             [A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]-[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9])
                 SERVER=$(ask v_url "" "relay URL or inviter ip[:port] — wss://domain / ws://ip:port (empty = serverless, find on LAN)")
