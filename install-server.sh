@@ -32,18 +32,18 @@ usage: install-server.sh [--domain D] [--addr HOST:PORT] [--email E] [--family-n
   --help, -h         this text
 EOF
 }
-# val FLAG VALUE — a flag's value must exist and not be another flag
+# val NARGS FLAG [VALUE] — a flag needs a value (may be '') that isn't another flag
 val() {
-    case "${2-}" in
-        ''|-*) usage >&2; echo "install-server.sh: $1 needs a value" >&2; exit 2 ;;
-    esac
+    if [ "$1" -lt 2 ] || case "${3-}" in -*) true ;; *) false ;; esac; then
+        usage >&2; echo "install-server.sh: $2 needs a value" >&2; exit 2
+    fi
 }
 while [ $# -gt 0 ]; do
     case "$1" in
-        --domain)      val "$1" "${2-}"; DOMAIN="$2"; shift 2 ;;
-        --addr)        val "$1" "${2-}"; ADDR="$2"; shift 2 ;;
-        --email)       val "$1" "${2-}"; EMAIL="$2"; shift 2 ;;
-        --family-name) val "$1" "${2-}"; FAMILY="$2"; shift 2 ;;
+        --domain)      val $# "$1" "${2-}"; DOMAIN="$2"; shift 2 ;;
+        --addr)        val $# "$1" "${2-}"; ADDR="$2"; shift 2 ;;
+        --email)       val $# "$1" "${2-}"; EMAIL="$2"; shift 2 ;;
+        --family-name) val $# "$1" "${2-}"; FAMILY="$2"; shift 2 ;;
         --no-proxy)    PROXY_CFG=no; shift ;;
         --no-firewall) FW_CFG=no; shift ;;
         --yes|-y)      YES=yes; shift ;;
