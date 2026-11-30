@@ -1,12 +1,18 @@
 mod doctor;
-mod jsonc;
 mod geometry;
 mod install;
+mod jsonc;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "murmurt", version, about = "murmur theme — waybar island tooling", disable_help_flag = true)]
+#[command(
+    name = "murmurt",
+    version,
+    about = "murmur theme — waybar island tooling",
+    disable_help_flag = true,
+    disable_help_subcommand = true
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -37,20 +43,17 @@ enum Cmd {
     /// probe the island's on-screen geometry via AT-SPI, print JSON
     Geometry,
     /// print shell completions (bash|zsh|fish) on stdout
-    Completions {
-        shell: clap_complete::Shell,
-    },
+    Completions { shell: clap_complete::Shell },
+    /// Print help
+    #[command(hide = true)]
+    Help,
 }
 
 // ---------- same paint kit as murmurctl/murmurd ----------
 
 fn paint(code: &str, s: impl std::fmt::Display) -> String {
     use std::io::IsTerminal;
-    if std::io::stdout().is_terminal() {
-        format!("\x1b[{code}m{s}\x1b[0m")
-    } else {
-        s.to_string()
-    }
+    if std::io::stdout().is_terminal() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
 }
 
 const ART: &str = " _ __ ___  _   _ _ __ _ __ ___  _   _ _ __\n\
@@ -93,7 +96,20 @@ async fn main() -> anyhow::Result<()> {
         print_help();
         return Ok(());
     }
-    match cli.cmd.unwrap() {
+    let Some(cmd) = cli.cmd else { unreachable!() };
+    if !matches!(cmd, Cmd::Completions { .. } | Cmd::Help) {
+        // every path below is rooted at HOME; an empty one would scope
+        // the /proc config discovery to "anything"
+        match std::env::var_os("HOME") {
+            Some(h) if std::path::Path::new(&h).is_absolute() => {}
+            _ => anyhow::bail!("HOME must be set to an absolute path"),
+        }
+    }
+    match cmd {
+        Cmd::Help => {
+            print_help();
+            Ok(())
+        }
         Cmd::Install { no_merge, waybar_config } => install::install(no_merge, waybar_config),
         Cmd::Uninstall { waybar_config } => install::uninstall(waybar_config),
         Cmd::Doctor => doctor::doctor(),

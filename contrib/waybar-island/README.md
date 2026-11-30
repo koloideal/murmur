@@ -52,7 +52,7 @@ murmur online ●  <track title> ∿
 | `murmur-player.py` | `~/.local/bin/` — GTK4 popup, GApplication daemon |
 | `murmur-player-toggle.sh` | `~/.local/bin/` — one `gdbus` Activate call |
 | `murmur-island-hover.py` | `~/.local/bin/` — hover hotkeys: cursor over the track label → hyprland `murmur` submap |
-| `murmur.player.service` | `~/.local/share/dbus-1/services/` — D-Bus activation |
+| `murmur.player.service` | `~/.local/share/dbus-1/services/` — D-Bus activation; replace `@BIN@` with the absolute path of your `~/.local/bin` (D-Bus does not expand variables) |
 | `waybar.modules.jsonc` | merge into waybar `config.jsonc` |
 | `waybar.style.css` | merge into waybar `style.css` |
 | `hyprland.conf` | `exec-once` line — keeps the daemon warm |

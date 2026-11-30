@@ -4,12 +4,30 @@
 use anyhow::Result;
 use std::process::Command;
 
+/// PATH lookup without shelling out — `which` itself is not in every
+/// base install, and its absence would mark every dependency missing.
 fn have(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        std::fs::metadata(dir.join(bin)).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    })
+}
+
+fn runtime_dir() -> String {
+    use std::os::unix::fs::MetadataExt;
+    std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
+        let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1000);
+        format!("/run/user/{uid}")
+    })
+}
+
+/// The installed D-Bus service must launch the player this install
+/// wrote — a stale or foreign `Exec=` silently breaks activation.
+fn dbus_service_ok(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path).map(|t| t == crate::install::dbus_service_text()).unwrap_or(false)
 }
 
 fn python_module(modname: &str) -> bool {
@@ -95,7 +113,13 @@ struct Missing {
 
 fn check(missing: &mut Missing, label: impl Into<String>, ok: bool, required: bool) {
     let label = label.into();
-    let mark = if ok { "ok  " } else if required { "MISS" } else { "warn" };
+    let mark = if ok {
+        "ok  "
+    } else if required {
+        "MISS"
+    } else {
+        "warn"
+    };
     println!("  [{mark}] {label}");
     if !ok {
         if required {
@@ -129,7 +153,12 @@ pub fn doctor() -> Result<()> {
     check(&mut missing, "hyprctl (hyprland)", have("hyprctl"), true);
     check(&mut missing, "python3", have("python3"), true);
     check(&mut missing, "python-gi/gtk4", gtk4(), true);
-    check(&mut missing, "python-atspi (hover hotkeys, geometry)", python_module("gi") && python_module("gi.repository.Atspi") || python_module("atspi"), false);
+    check(
+        &mut missing,
+        "python-atspi (hover hotkeys, geometry)",
+        python_module("gi") && python_module("gi.repository.Atspi") || python_module("atspi"),
+        false,
+    );
     check(&mut missing, "python-PIL", python_module("PIL"), false);
     check(&mut missing, "python-cairo", python_module("cairo"), false);
     check(&mut missing, "playerctl", have("playerctl"), true);
@@ -140,22 +169,33 @@ pub fn doctor() -> Result<()> {
     check(&mut missing, "font: Unbounded", font_installed("Unbounded"), false);
     check(&mut missing, "font: Onest", font_installed("Onest"), false);
 
-    let home = std::env::var("HOME").unwrap_or_default();
-    for f in [
-        format!("{home}/.local/bin/murmur-island.py"),
-        format!("{home}/.local/bin/murmur-player.py"),
-        format!("{home}/.local/bin/murmur-player-toggle.sh"),
-        format!("{home}/.local/bin/murmur-island-hover.py"),
-        format!("{home}/.local/bin/murmur-player-swipe.sh"),
-        format!("{home}/.local/share/dbus-1/services/murmur.player.service"),
+    let bin = crate::install::home().join(".local/bin");
+    for name in [
+        "murmur-island.py",
+        "murmur-player.py",
+        "murmur-player-toggle.sh",
+        "murmur-island-hover.py",
+        "murmur-player-swipe.sh",
     ] {
-        check(&mut missing, format!("file: {f}"), std::path::Path::new(&f).exists(), true);
+        let f = bin.join(name);
+        check(&mut missing, format!("file: {}", f.display()), f.exists(), true);
     }
+    let svc = crate::install::dbus_service_path();
+    check(&mut missing, format!("file: {} (current Exec=)", svc.display()), dbus_service_ok(&svc), true);
 
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
-    let sock = format!("{runtime}/murmur.sock");
+    let sock = format!("{}/murmur.sock", runtime_dir());
     check(&mut missing, "murmurd socket", std::path::Path::new(&sock).exists(), true);
-    check(&mut missing, "hover daemon running", have("pgrep") && Command::new("pgrep").args(["-f", "murmur-island-hover"]).output().map(|o| o.status.success()).unwrap_or(false), false);
+    check(
+        &mut missing,
+        "hover daemon running",
+        have("pgrep")
+            && Command::new("pgrep")
+                .args(["-f", "murmur-island-hover"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false),
+        false,
+    );
 
     // Notification popups are half the visual product. A green island
     // beside a swaync that never got the murmur rules is exactly the
@@ -163,27 +203,13 @@ pub fn doctor() -> Result<()> {
     check(&mut missing, "swaync binary", have("swaync"), false);
     let (swaync_config, swaync_style) = crate::install::swaync_target_paths();
     let style_text = std::fs::read_to_string(&swaync_style).unwrap_or_default();
-    let style_ok = style_text.contains(".notification.low")
-        && style_text.contains("Unbounded")
-        && style_text.contains("Onest");
-    check(
-        &mut missing,
-        format!("swaync popup stylesheet ({})", swaync_style.display()),
-        style_ok,
-        true,
-    );
-    let tag_ok = swaync_style
-        .parent()
-        .map(|d| d.join("murmur-tag.png").exists())
-        .unwrap_or(false);
+    let style_ok =
+        style_text.contains(".notification.low") && style_text.contains("Unbounded") && style_text.contains("Onest");
+    check(&mut missing, format!("swaync popup stylesheet ({})", swaync_style.display()), style_ok, true);
+    let tag_ok = swaync_style.parent().map(|d| d.join("murmur-tag.png").exists()).unwrap_or(false);
     check(&mut missing, "swaync murmur tag image", tag_ok, true);
     let (rules_ok, inline_ok) = swaync_rules_ok(&swaync_config);
-    check(
-        &mut missing,
-        format!("swaync murmur visibility rules ({})", swaync_config.display()),
-        rules_ok,
-        true,
-    );
+    check(&mut missing, format!("swaync murmur visibility rules ({})", swaync_config.display()), rules_ok, true);
     check(&mut missing, "swaync inline replies", inline_ok, false);
 
     println!();
@@ -191,7 +217,8 @@ pub fn doctor() -> Result<()> {
         println!("everything essential is present.");
     } else {
         let package_missing: Vec<String> = missing
-            .all.iter()
+            .all
+            .iter()
             .filter(|m| {
                 !m.starts_with("file:")
                     && !m.starts_with("murmurd")
@@ -214,13 +241,17 @@ pub fn doctor() -> Result<()> {
             println!("island fonts missing — they are embedded, reinstall:\n  murmurt install");
         }
         if missing.all.iter().any(|m| m.starts_with("font: JetBrainsMono")) {
-            println!("JetBrainsMono Nerd Font missing — install it with your package manager (e.g. ttf-jetbrains-mono-nerd)");
+            println!(
+                "JetBrainsMono Nerd Font missing — install it with your package manager (e.g. ttf-jetbrains-mono-nerd)"
+            );
         }
         if missing.all.iter().any(|m| m.starts_with("murmurd")) {
             println!("murmurd not running — start it:\n  systemctl --user start murmurd   # or: murmurd run");
         }
         if missing.all.iter().any(|m| m.starts_with("hover")) {
-            println!("hover daemon not running — it autostarts via hyprland exec-once; re-login or run murmur-island-hover.py manually");
+            println!(
+                "hover daemon not running — it autostarts via hyprland exec-once; re-login or run murmur-island-hover.py manually"
+            );
         }
     }
     if !missing.required.is_empty() {

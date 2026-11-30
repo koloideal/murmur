@@ -2,7 +2,7 @@
 //! so `murmurt install` is all a fresh machine needs. Config merges
 //! are marker-delimited blocks — idempotent, replaceable, removable.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -32,24 +32,88 @@ const FONTS: &[(&str, &[u8])] = &[
 /// Marker lines as they appear in each comment syntax.
 fn markers(syntax: &str) -> (String, String) {
     match syntax {
-        "css" => (
-            "/* >>> murmur island */".into(),
-            "/* <<< murmur island */".into(),
-        ),
+        "css" => ("/* >>> murmur island */".into(), "/* <<< murmur island */".into()),
         "//" => ("// >>> murmur island".into(), "// <<< murmur island".into()),
         "--" => ("-- >>> murmur island".into(), "-- <<< murmur island".into()),
         _ => ("# >>> murmur island".into(), "# <<< murmur island".into()),
     }
 }
 
-fn home() -> PathBuf {
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Merge diagnostics, muted while uninstall replays a merge only to
+/// compare its result against the live file.
+macro_rules! say {
+    ($($t:tt)*) => {
+        if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+            println!($($t)*);
+        }
+    };
+}
+
+fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    let out = f();
+    QUIET.store(false, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+pub(crate) fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME unset"))
 }
 
-fn write_file(path: &Path, data: &[u8], exec: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
+fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(fallback))
+}
+
+pub(crate) fn config_home() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+pub(crate) fn data_home() -> PathBuf {
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
+pub(crate) fn dbus_service_path() -> PathBuf {
+    data_home().join("dbus-1/services/murmur.player.service")
+}
+
+fn font_dir() -> PathBuf {
+    data_home().join("fonts/murmur")
+}
+
+/// D-Bus `Exec=` lines get no shell or variable expansion — the
+/// absolute script path is rendered in at install time.
+pub(crate) fn dbus_service_text() -> String {
+    let bin = home().join(".local/bin");
+    String::from_utf8_lossy(DBUS_SERVICE).replace("@BIN@", &bin.to_string_lossy())
+}
+
+/// Write via a sibling temp file and rename. Truncating in place breaks
+/// whoever has the file open right now: fonts are mmap'd by every
+/// running GTK process (a shrinking mmap is SIGBUS), scripts may be
+/// mid-read by a shell. Symlinks are resolved first so a dotfiles link
+/// keeps pointing at the edited file instead of being replaced.
+fn atomic_write(path: &Path, data: &[u8], mode: Option<u32>) -> Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
+    let name = target.file_name().and_then(|n| n.to_str()).context("write target has no file name")?;
+    let tmp = target.with_file_name(format!(".{name}.{}.murmurt-tmp", std::process::id()));
+    let perms = match mode {
+        Some(m) => fs::Permissions::from_mode(m),
+        None => fs::metadata(&target).map(|m| m.permissions()).unwrap_or_else(|_| fs::Permissions::from_mode(0o644)),
+    };
+    let result =
+        fs::write(&tmp, data).and_then(|_| fs::set_permissions(&tmp, perms)).and_then(|_| fs::rename(&tmp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("writing {}", target.display()))
+}
+
+fn write_file(path: &Path, data: &[u8], exec: bool) -> Result<()> {
     // Rewriting identical bytes would only bump mtime — and font mtimes
     // are a signal for "the running waybar predates this font", which
     // decides between SIGUSR2 and a full waybar restart.
@@ -60,17 +124,49 @@ fn write_file(path: &Path, data: &[u8], exec: bool) -> Result<()> {
         println!("  unchanged {}", path.display());
         return Ok(());
     }
-    fs::write(path, data).with_context(|| format!("writing {}", path.display()))?;
-    if exec {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    }
+    atomic_write(path, data, Some(if exec { 0o755 } else { 0o644 }))?;
     println!("  wrote {}", path.display());
     Ok(())
 }
 
+fn write_config(path: &Path, data: &str) -> Result<()> {
+    atomic_write(path, data.as_bytes(), None)
+}
+
+/// Marker blocks must pair up. A lone open marker would make the line
+/// walkers below swallow everything to EOF — the user's own config.
+fn check_markers(content: &str, syntax: &str) -> Result<()> {
+    let (open, close) = markers(syntax);
+    let mut open_line = None;
+    for (n, line) in content.lines().enumerate() {
+        let t = line.trim();
+        if t == open {
+            if let Some(prev) = open_line {
+                bail!("line {}: `{open}` again before the block opened on line {prev} was closed", n + 1);
+            }
+            open_line = Some(n + 1);
+        } else if t == close {
+            if open_line.is_none() {
+                bail!("line {}: `{close}` without a matching `{open}`", n + 1);
+            }
+            open_line = None;
+        }
+    }
+    if let Some(n) = open_line {
+        bail!("line {n}: `{open}` has no matching `{close}`");
+    }
+    Ok(())
+}
+
+fn report_markers(path: &Path, e: &anyhow::Error) {
+    println!("  ERROR: {}: {e:#}", path.display());
+    println!("         left untouched — fix the murmur island markers by hand and re-run");
+}
+
 /// Replace the marker block in `content` with `block`, or append it.
 /// Idempotent: re-running upgrades the block in place.
-fn merge_block(content: &str, block: &str, syntax: &str) -> String {
+fn merge_block(content: &str, block: &str, syntax: &str) -> Result<String> {
+    check_markers(content, syntax)?;
     let (open, close) = markers(syntax);
     let mut out = String::new();
     let mut inside = false;
@@ -95,11 +191,12 @@ fn merge_block(content: &str, block: &str, syntax: &str) -> String {
     if !found {
         out.push_str(&format!("\n{open}\n{}\n{close}\n", block.trim_end()));
     }
-    out
+    Ok(out)
 }
 
 /// Remove the marker block entirely.
-fn strip_block(content: &str, syntax: &str) -> String {
+fn strip_block(content: &str, syntax: &str) -> Result<String> {
+    check_markers(content, syntax)?;
     let (open, close) = markers(syntax);
     let mut out = String::new();
     let mut inside = false;
@@ -118,14 +215,11 @@ fn strip_block(content: &str, syntax: &str) -> String {
             out.push('\n');
         }
     }
-    out
+    Ok(out)
 }
 
 fn backup_path(path: &Path) -> PathBuf {
-    path.with_file_name(format!(
-        "{}.murmurt-bak",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("config")
-    ))
+    path.with_file_name(format!("{}.murmurt-bak", path.file_name().and_then(|n| n.to_str()).unwrap_or("config")))
 }
 
 fn backup_once(path: &Path) -> Result<()> {
@@ -137,6 +231,43 @@ fn backup_once(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// argv and cwd of every process whose argv0 basename is `name`.
+fn procs_named(name: &str) -> Vec<(Vec<String>, Option<PathBuf>)> {
+    let mut out = Vec::new();
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in procs.flatten() {
+        let Ok(cmd) = fs::read_to_string(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = cmd.split('\0').filter(|a| !a.is_empty()).map(String::from).collect();
+        if args.first().and_then(|a| a.rsplit('/').next()) != Some(name) {
+            continue;
+        }
+        out.push((args, fs::read_link(entry.path().join("cwd")).ok()));
+    }
+    out
+}
+
+/// A path argument of a foreign process, relative to that process' cwd.
+fn resolve_proc_path(p: PathBuf, cwd: &Option<PathBuf>) -> Option<PathBuf> {
+    if p.is_absolute() { Some(p) } else { cwd.as_ref().map(|c| c.join(p)) }
+}
+
+fn waybar_args_config(args: &[&str]) -> Option<PathBuf> {
+    let mut i = 1; // argv0
+    while i < args.len() {
+        match args[i] {
+            "-c" | "--config" if i + 1 < args.len() => return Some(PathBuf::from(args[i + 1])),
+            a if a.starts_with("--config=") => return Some(PathBuf::from(&a["--config=".len()..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The waybar config in use: the running waybar's -c argument wins,
 /// then the usual suspects. Canonicalized and deduped.
 fn waybar_configs(over: &Option<String>) -> Vec<PathBuf> {
@@ -144,34 +275,22 @@ fn waybar_configs(over: &Option<String>) -> Vec<PathBuf> {
         return vec![PathBuf::from(p)];
     }
     let mut out: Vec<PathBuf> = Vec::new();
-    if let Ok(procs) = fs::read_dir("/proc") {
-        for entry in procs.flatten() {
-            let Ok(cmd) = fs::read_to_string(entry.path().join("cmdline")) else { continue };
-            if !cmd.starts_with("waybar") && !cmd.contains("/waybar\0") {
-                continue;
-            }
-            let args: Vec<&str> = cmd.split('\0').collect();
-            for (i, a) in args.iter().enumerate() {
-                if (*a == "-c" || *a == "--config") && i + 1 < args.len() {
-                    let path = PathBuf::from(args[i + 1]);
-                    // A live waybar often points into ~/.config, which may
-                    // itself be a symlink into a dotfiles repo — canonicalize
-                    // later and edit the real file. But a path outside this
-                    // HOME is not this install's business: under a test or
-                    // custom HOME it would make the installer write into the
-                    // invoking user's real dotfiles.
-                    if path.starts_with(home()) {
-                        out.push(path);
-                    }
-                }
-            }
+    for (args, cwd) in procs_named("waybar") {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Some(path) = waybar_args_config(&args).and_then(|p| resolve_proc_path(p, &cwd)) else {
+            continue;
+        };
+        // A live waybar often points into ~/.config, which may itself be
+        // a symlink into a dotfiles repo — canonicalize later and edit the
+        // real file. But a path outside this HOME is not this install's
+        // business: under a test or custom HOME it would make the
+        // installer write into the invoking user's real dotfiles.
+        if path.starts_with(home()) {
+            out.push(path);
         }
     }
-    for c in [
-        home().join(".config/waybar/config.jsonc"),
-        home().join(".config/hypr/waybar/config.jsonc"),
-        home().join(".config/waybar/config"),
-    ] {
+    let cfg = config_home();
+    for c in [cfg.join("waybar/config.jsonc"), cfg.join("hypr/waybar/config.jsonc"), cfg.join("waybar/config")] {
         if c.exists() {
             out.push(c);
         }
@@ -190,10 +309,7 @@ fn waybar_configs(over: &Option<String>) -> Vec<PathBuf> {
 /// everything up to the first blank line, if it's all comments.
 fn fragment_body(src: &str, comment: &str) -> String {
     if let Some(idx) = src.find("\n\n") {
-        if src[..idx]
-            .lines()
-            .all(|l| l.trim().is_empty() || l.trim_start().starts_with(comment))
-        {
+        if src[..idx].lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with(comment)) {
             return src[idx + 2..].trim_end().to_string();
         }
     }
@@ -205,11 +321,10 @@ fn fragment_body(src: &str, comment: &str) -> String {
 /// and compact formatting survive. Skips if the group is already
 /// referenced inside any modules array.
 fn merge_modules_array(content: &str) -> String {
-    let referenced = content.lines().any(|l| {
-        l.contains("\"group/murmur\"") && !l.trim_start().starts_with("\"group/murmur\":")
-    });
+    let referenced =
+        content.lines().any(|l| l.contains("\"group/murmur\"") && !l.trim_start().starts_with("\"group/murmur\":"));
     if referenced {
-        println!("  note: \"group/murmur\" already referenced — leaving module arrays untouched");
+        say!("  note: \"group/murmur\" already referenced — leaving module arrays untouched");
         return content.to_string();
     }
     let scan = crate::jsonc::scan(content);
@@ -237,7 +352,7 @@ fn merge_modules_array(content: &str) -> String {
             crate::jsonc::replace_range(content, pos, close, &frag)
         }
         None => {
-            println!("  warn: no \"modules-left\" array found — add \"group/murmur\" to your modules manually");
+            say!("  warn: no \"modules-left\" array found — add \"group/murmur\" to your modules manually");
             content.to_string()
         }
     }
@@ -247,14 +362,13 @@ fn merge_modules_array(content: &str) -> String {
 /// brace — positional, comma-correct for empty and non-empty objects.
 fn merge_module_defs(content: &str) -> String {
     if content.contains("\"custom/murmur-status\"") && !content.contains(">>> murmur island") {
-        println!("  note: murmur modules already defined manually — not touching definitions");
+        say!("  note: murmur modules already defined manually — not touching definitions");
         return content.to_string();
     }
-    let content = &strip_blocks_in_jsonc(content);
     let body = fragment_body(WAYBAR_MODULES, "//");
     let scan = crate::jsonc::scan(content);
     let Some(pos) = scan.root_open() else {
-        println!("  warn: no root object found — is this a waybar config?");
+        say!("  warn: no root object found — is this a waybar config?");
         return content.to_string();
     };
     // the fragment ends with a trailing comma — correct only when the
@@ -286,8 +400,30 @@ fn merge_module_defs(content: &str) -> String {
     crate::jsonc::insert_at(content, pos, &frag)
 }
 
-fn strip_blocks_in_jsonc(content: &str) -> String {
-    strip_block(content, "//")
+fn merge_bar(bar: &str) -> String {
+    merge_modules_array(&merge_module_defs(bar))
+}
+
+/// Merge the island into a waybar config: one root object, or the
+/// multi-bar form — a root array with one object per bar, each of
+/// which needs its own module definitions and reference.
+fn merge_waybar_config(content: &str) -> Result<String> {
+    let stripped = strip_block(content, "//")?;
+    let scan = crate::jsonc::scan(&stripped);
+    if scan.root_open().is_some() {
+        return Ok(merge_bar(&stripped));
+    }
+    let bars = scan.root_array_objects();
+    if bars.is_empty() {
+        say!("  warn: no root object or array of bars found — is this a waybar config?");
+        return Ok(content.to_string());
+    }
+    let mut out = stripped.clone();
+    for &(open, close) in bars.iter().rev() {
+        let merged = merge_bar(&stripped[open..=close]);
+        out = crate::jsonc::replace_range(&out, open, close + 1, &merged);
+    }
+    Ok(out)
 }
 
 fn merge_waybar(over: &Option<String>) -> Result<()> {
@@ -297,33 +433,37 @@ fn merge_waybar(over: &Option<String>) -> Result<()> {
         return Ok(());
     }
     for cfg in &cfgs {
-        backup_once(cfg)?;
         let content = fs::read_to_string(cfg).with_context(|| format!("reading {}", cfg.display()))?;
-        let merged = merge_module_defs(&content);
-        let merged = merge_modules_array(&merged);
-        if merged != content {
-            // hard gate: a merge we can't validate never touches the file
-            if crate::jsonc::valid_jsonc(&merged) {
-                fs::write(cfg, merged)?;
-                println!("  merged module defs + group/murmur into {}", cfg.display());
-            } else {
-                println!("  ERROR: merged config would be invalid jsonc — left {} untouched", cfg.display());
-                println!("         merge manually from contrib/waybar-island/waybar.modules.jsonc");
+        match merge_waybar_config(&content) {
+            Err(e) => report_markers(cfg, &e),
+            Ok(merged) if merged != content => {
+                // hard gate: a merge we can't validate never touches the file
+                if crate::jsonc::valid_jsonc(&merged) {
+                    backup_once(cfg)?;
+                    write_config(cfg, &merged)?;
+                    println!("  merged module defs + group/murmur into {}", cfg.display());
+                } else {
+                    println!("  ERROR: merged config would be invalid jsonc — left {} untouched", cfg.display());
+                    println!("         merge manually from contrib/waybar-island/waybar.modules.jsonc");
+                }
             }
+            Ok(_) => {}
         }
 
         let css = cfg.with_file_name("style.css");
         if css.exists() {
-            backup_once(&css)?;
             let content = fs::read_to_string(&css)?;
             if content.contains("#custom-murmur-status") && !content.contains(">>> murmur island") {
                 println!("  note: {} already styles murmur modules manually — not touching it", css.display());
             } else {
-                let body = fragment_body(WAYBAR_STYLE, "/*");
-                let merged = merge_block(&content, &body, "css");
-                if merged != content {
-                    fs::write(&css, merged)?;
-                    println!("  merged island styles into {}", css.display());
+                match merge_block(&content, &waybar_style_body(), "css") {
+                    Err(e) => report_markers(&css, &e),
+                    Ok(merged) if merged != content => {
+                        backup_once(&css)?;
+                        write_config(&css, &merged)?;
+                        println!("  merged island styles into {}", css.display());
+                    }
+                    Ok(_) => {}
                 }
             }
         } else {
@@ -333,36 +473,49 @@ fn merge_waybar(over: &Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn waybar_style_body() -> String {
+    fragment_body(WAYBAR_STYLE, "/*")
+}
+
+/// `(path, block, comment syntax, manual-setup needle, merged message)`
+/// for each hyprland config flavour.
+fn hyprland_targets() -> [(PathBuf, &'static str, &'static str, &'static str, &'static str); 2] {
+    let dir = config_home().join("hypr");
+    [
+        (
+            dir.join("hyprland.lua"),
+            HYPR_LUA,
+            "--",
+            "define_submap",
+            "merged island block into {} — check the autostart note inside",
+        ),
+        (dir.join("hyprland.conf"), HYPR_CONF, "#", "submap = murmur", "merged autostart+submap into {}"),
+    ]
+}
+
 fn merge_hyprland() -> Result<()> {
-    let lua = home().join(".config/hypr/hyprland.lua");
-    let conf = home().join(".config/hypr/hyprland.conf");
-    if lua.exists() {
-        backup_once(&lua)?;
-        let content = fs::read_to_string(&lua)?;
-        if content.contains("define_submap") && content.contains("murmur") && !content.contains(">>> murmur island") {
-            println!("  note: {} already has a murmur submap — not touching it", lua.display());
-            return Ok(());
+    let mut any = false;
+    for (path, block, syntax, manual, msg) in hyprland_targets() {
+        if !path.exists() {
+            continue;
         }
-        let merged = merge_block(&content, HYPR_LUA, "--");
-        if merged != content {
-            fs::write(&lua, merged)?;
-            println!("  merged island block into {} — check the autostart note inside", lua.display());
+        any = true;
+        let content = fs::read_to_string(&path)?;
+        if content.contains(manual) && content.contains("murmur") && !content.contains(">>> murmur island") {
+            println!("  note: {} already has a murmur submap — not touching it", path.display());
+            continue;
         }
-    }
-    if conf.exists() {
-        backup_once(&conf)?;
-        let content = fs::read_to_string(&conf)?;
-        if content.contains("submap = murmur") && !content.contains(">>> murmur island") {
-            println!("  note: {} already has a murmur submap — not touching it", conf.display());
-            return Ok(());
-        }
-        let merged = merge_block(&content, HYPR_CONF, "#");
-        if merged != content {
-            fs::write(&conf, merged)?;
-            println!("  merged autostart+submap into {}", conf.display());
+        match merge_block(&content, block, syntax) {
+            Err(e) => report_markers(&path, &e),
+            Ok(merged) if merged != content => {
+                backup_once(&path)?;
+                write_config(&path, &merged)?;
+                println!("  {}", msg.replace("{}", &path.display().to_string()));
+            }
+            Ok(_) => {}
         }
     }
-    if !lua.exists() && !conf.exists() {
+    if !any {
         println!("  note: no hyprland config found — skipping (not on hyprland?)");
     }
     Ok(())
@@ -400,20 +553,12 @@ fn swaync_args_paths(args: &[&str]) -> (Option<PathBuf>, Option<PathBuf>) {
 /// default next to a running custom instance is perfectly valid and
 /// perfectly invisible.
 fn running_swaync_paths() -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut found = (None, None);
-    if let Ok(procs) = fs::read_dir("/proc") {
-        for entry in procs.flatten() {
-            let Ok(cmd) = fs::read_to_string(entry.path().join("cmdline")) else { continue };
-            let args: Vec<&str> = cmd.split('\0').filter(|a| !a.is_empty()).collect();
-            let Some(argv0) = args.first() else { continue };
-            if argv0.rsplit('/').next() != Some("swaync") {
-                continue;
-            }
-            found = swaync_args_paths(&args);
-            break;
-        }
-    }
-    found
+    let Some((args, cwd)) = procs_named("swaync").into_iter().next() else {
+        return (None, None);
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (config, style) = swaync_args_paths(&args);
+    (config.and_then(|p| resolve_proc_path(p, &cwd)), style.and_then(|p| resolve_proc_path(p, &cwd)))
 }
 
 /// The murmur notification mirror needs three things in swaync: the
@@ -423,8 +568,8 @@ fn running_swaync_paths() -> (Option<PathBuf>, Option<PathBuf>) {
 /// machine gets the reference config whole; an existing one gets only
 /// the routing keys merged in, byte-preserving around them.
 fn reference_visibility_entries() -> Vec<(String, String)> {
-    let reference: serde_json::Value = serde_json::from_str(SWAYNC_CONFIG)
-        .expect("embedded swaync reference config must be valid json");
+    let reference: serde_json::Value =
+        serde_json::from_str(SWAYNC_CONFIG).expect("embedded swaync reference config must be valid json");
     reference["notification-visibility"]
         .as_object()
         .expect("reference notification-visibility must be an object")
@@ -468,11 +613,7 @@ fn visibility_object_text() -> String {
 fn close_indent(content: &str, pos: usize, default: &str) -> String {
     let line_start = content[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let before = &content[line_start..pos];
-    if before.trim().is_empty() && !before.is_empty() {
-        before.to_string()
-    } else {
-        default.to_string()
-    }
+    if before.trim().is_empty() && !before.is_empty() { before.to_string() } else { default.to_string() }
 }
 
 /// Insert one top-level property before the root close, preserving the
@@ -480,9 +621,7 @@ fn close_indent(content: &str, pos: usize, default: &str) -> String {
 /// merger, including re-merge after a trailing comma.
 fn insert_root_property(content: &str, property: &str) -> Result<String> {
     let scan = crate::jsonc::scan(content);
-    let close = scan
-        .root_close()
-        .context("swaync config has no root object")?;
+    let close = scan.root_close().context("swaync config has no root object")?;
     let mut pos = close;
     let bytes = content.as_bytes();
     while pos > 0 && matches!(bytes[pos - 1], b' ' | b'\t' | b'\n' | b'\r') {
@@ -498,8 +637,7 @@ fn insert_root_property(content: &str, property: &str) -> Result<String> {
     frag.push_str(property);
     frag.push('\n');
     let merged = crate::jsonc::replace_range(content, pos, close, &frag);
-    serde_json::from_str::<serde_json::Value>(&merged)
-        .context("merged swaync config would not be valid json")?;
+    serde_json::from_str::<serde_json::Value>(&merged).context("merged swaync config would not be valid json")?;
     Ok(merged)
 }
 
@@ -510,20 +648,18 @@ fn insert_root_property(content: &str, property: &str) -> Result<String> {
 /// they differ — that's a deliberate user override, and doctor reports
 /// it instead of the installer fighting them.
 fn merge_swaync_config(content: &str) -> Result<(String, bool)> {
-    serde_json::from_str::<serde_json::Value>(content)
-        .context("swaync config is not valid strict json — leaving it untouched")?;
+    let root: serde_json::Value =
+        serde_json::from_str(content).context("swaync config is not valid strict json — leaving it untouched")?;
+    let existing: Vec<String> =
+        root["notification-visibility"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     let mut out = content.to_string();
 
     let scan = crate::jsonc::scan(&out);
-    if let (Some((open, nonempty)), Some(close)) = (
-        scan.object_open("notification-visibility"),
-        scan.object_close("notification-visibility"),
-    ) {
-        let section = &out[open..close];
-        let missing: Vec<_> = reference_visibility_entries()
-            .into_iter()
-            .filter(|(key, _)| !section.contains(&format!("\"{key}\"")))
-            .collect();
+    if let (Some((_, nonempty)), Some(close)) =
+        (scan.object_open("notification-visibility"), scan.object_close("notification-visibility"))
+    {
+        let missing: Vec<_> =
+            reference_visibility_entries().into_iter().filter(|(key, _)| !existing.contains(key)).collect();
         if !missing.is_empty() {
             let mut pos = close;
             let bytes = out.as_bytes();
@@ -548,13 +684,13 @@ fn merge_swaync_config(content: &str) -> Result<(String, bool)> {
             serde_json::from_str::<serde_json::Value>(&out)
                 .context("merged swaync visibility rules would not be valid json")?;
         }
-    } else if !out.contains("\"notification-visibility\"") {
+    } else if root.get("notification-visibility").is_none() {
         out = insert_root_property(&out, &visibility_object_text())?;
     } else {
         println!("  note: notification-visibility exists but is not an object — leaving it untouched");
     }
 
-    if !out.contains("\"notification-inline-replies\"") {
+    if root.get("notification-inline-replies").is_none() {
         out = insert_root_property(&out, "  \"notification-inline-replies\": true")?;
     }
     let changed = out != content;
@@ -566,14 +702,11 @@ fn merge_swaync_config(content: &str) -> Result<(String, bool)> {
 /// user deliberately changed are left alone, and the surrounding file is
 /// necessarily re-serialized rather than byte-preserved.
 fn strip_swaync_config(content: &str) -> Result<(String, bool)> {
-    let mut root: serde_json::Value = serde_json::from_str(content)
-        .context("swaync config is not valid strict json — leaving it untouched")?;
+    let mut root: serde_json::Value =
+        serde_json::from_str(content).context("swaync config is not valid strict json — leaving it untouched")?;
     let reference: serde_json::Value = serde_json::from_str(SWAYNC_CONFIG)?;
     let mut changed = false;
-    if let Some(visibility) = root
-        .get_mut("notification-visibility")
-        .and_then(serde_json::Value::as_object_mut)
-    {
+    if let Some(visibility) = root.get_mut("notification-visibility").and_then(serde_json::Value::as_object_mut) {
         if let Some(reference_visibility) = reference["notification-visibility"].as_object() {
             for (key, value) in reference_visibility {
                 if visibility.get(key) == Some(value) {
@@ -583,9 +716,7 @@ fn strip_swaync_config(content: &str) -> Result<(String, bool)> {
             }
         }
         if visibility.is_empty() {
-            root.as_object_mut()
-                .expect("swaync root must be an object")
-                .remove("notification-visibility");
+            root.as_object_mut().expect("swaync root must be an object").remove("notification-visibility");
             changed = true;
         }
     }
@@ -603,45 +734,24 @@ fn strip_swaync_config(content: &str) -> Result<(String, bool)> {
 /// process, existing config/style files win independently; fresh
 /// machines get the standard XDG location.
 pub(crate) fn swaync_target_paths() -> (PathBuf, PathBuf) {
-    let candidates = [
-        home().join(".config/swaync"),
-        home().join(".config/hypr/swaync"),
-    ];
+    let candidates = [config_home().join("swaync"), config_home().join("hypr/swaync")];
     let (run_config, run_style) = running_swaync_paths();
     // A running instance only informs paths inside this HOME. Anything
     // else is either another user's process or a test/custom HOME — the
     // installer must never write outside the home it was pointed at.
-    let scoped = |p: Option<PathBuf>| {
-        p.filter(|path| path.is_absolute() && path.starts_with(home()))
-    };
+    let scoped = |p: Option<PathBuf>| p.filter(|path| path.is_absolute() && path.starts_with(home()));
     let (run_config, run_style) = (scoped(run_config), scoped(run_style));
     let config = run_config
-        .or_else(|| {
-            candidates
-                .iter()
-                .map(|d| d.join("config.json"))
-                .find(|p| p.exists())
-        })
+        .or_else(|| candidates.iter().map(|d| d.join("config.json")).find(|p| p.exists()))
         .unwrap_or_else(|| candidates[0].join("config.json"));
     let style = run_style
-        .or_else(|| {
-            candidates
-                .iter()
-                .map(|d| d.join("style.css"))
-                .find(|p| p.exists())
-        })
+        .or_else(|| candidates.iter().map(|d| d.join("style.css")).find(|p| p.exists()))
         .unwrap_or_else(|| config.with_file_name("style.css"));
     (config, style)
 }
 
 fn merge_swaync() -> Result<()> {
     let (config, style) = swaync_target_paths();
-    if let Some(parent) = config.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if let Some(parent) = style.parent() {
-        fs::create_dir_all(parent)?;
-    }
 
     // GTK resolves relative image URLs beside the stylesheet — not beside
     // config.json — so the tag always lands next to the css in use.
@@ -656,11 +766,14 @@ fn merge_swaync() -> Result<()> {
         } else if content.contains(".notification.low") && !content.contains(">>> murmur island") {
             println!("  note: {} already styles murmur manually — not touching it", style.display());
         } else {
-            backup_once(&style)?;
-            let merged = merge_block(&content, SWAYNC_STYLE, "css");
-            if merged != content {
-                fs::write(&style, merged)?;
-                println!("  merged murmur block into {}", style.display());
+            match merge_block(&content, SWAYNC_STYLE, "css") {
+                Err(e) => report_markers(&style, &e),
+                Ok(merged) if merged != content => {
+                    backup_once(&style)?;
+                    write_config(&style, &merged)?;
+                    println!("  merged murmur block into {}", style.display());
+                }
+                Ok(_) => {}
             }
         }
     } else {
@@ -670,11 +783,11 @@ fn merge_swaync() -> Result<()> {
     if !config.exists() {
         write_file(&config, SWAYNC_CONFIG.as_bytes(), false)?;
     } else {
-        backup_once(&config)?;
         let content = fs::read_to_string(&config)?;
         match merge_swaync_config(&content) {
             Ok((merged, changed)) if changed => {
-                fs::write(&config, merged)?;
+                backup_once(&config)?;
+                write_config(&config, &merged)?;
                 println!("  merged murmur visibility rules into {}", config.display());
             }
             Ok(_) => println!("  {} already has the murmur visibility rules", config.display()),
@@ -684,35 +797,39 @@ fn merge_swaync() -> Result<()> {
     Ok(())
 }
 
+fn install_self(bin: &Path) -> Result<()> {
+    let self_target = bin.join("murmurt");
+    let self_exe = std::env::current_exe()?;
+    let same = match (fs::canonicalize(&self_exe), fs::canonicalize(&self_target)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same {
+        return Ok(());
+    }
+    // An upgraded-in-place binary shows up as "... (deleted)" — the
+    // kernel still serves the running image through /proc/self/exe.
+    let source = if self_exe.exists() { self_exe } else { PathBuf::from("/proc/self/exe") };
+    let data = fs::read(&source).context("reading murmurt itself")?;
+    // Write-then-rename, never copy-in-place: the island shells out
+    // to `murmurt geometry` every few seconds, and truncating a
+    // running binary fails with ETXTBSY. Rename is atomic and the
+    // old inode keeps serving the running process.
+    atomic_write(&self_target, &data, Some(0o755)).context("installing murmurt itself")?;
+    println!("  wrote {}", self_target.display());
+    Ok(())
+}
+
 pub fn install(no_merge: bool, waybar_config: Option<String>) -> Result<()> {
     println!("installing murmur island:");
     let bin = home().join(".local/bin");
     for (name, data) in BIN_SCRIPTS {
         write_file(&bin.join(name), data, true)?;
     }
-    write_file(
-        &home().join(".local/share/dbus-1/services/murmur.player.service"),
-        DBUS_SERVICE,
-        false,
-    )?;
+    write_file(&dbus_service_path(), dbus_service_text().as_bytes(), false)?;
+    install_self(&bin)?;
 
-    // murmurt itself — relocatable means the installer installs itself
-    let self_target = bin.join("murmurt");
-    let self_exe = std::env::current_exe()?;
-    let same = fs::canonicalize(&self_exe).ok() == fs::canonicalize(&self_target).ok();
-    if !same {
-        // Write-then-rename, never copy-in-place: the island shells out
-        // to `murmurt geometry` every few seconds, and truncating a
-        // running binary fails with ETXTBSY. Rename is atomic and the
-        // old inode keeps serving the running process.
-        let tmp = bin.join(".murmurt.tmp");
-        fs::copy(&self_exe, &tmp).context("installing murmurt itself")?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-        fs::rename(&tmp, &self_target).context("installing murmurt itself")?;
-        println!("  wrote {}", self_target.display());
-    }
-
-    let fontdir = home().join(".local/share/fonts/murmur");
+    let fontdir = font_dir();
     for (name, data) in FONTS {
         write_file(&fontdir.join(name), data, false)?;
     }
@@ -721,12 +838,56 @@ pub fn install(no_merge: bool, waybar_config: Option<String>) -> Result<()> {
     if no_merge {
         println!("--no-merge: leaving configs untouched");
     } else {
-        merge_waybar(&waybar_config)?;
-        merge_hyprland()?;
-        merge_swaync()?;
+        // One unwritable config (a read-only home-manager symlink, say)
+        // must not leave the other integrations half-done.
+        let mut failed = Vec::new();
+        for (what, res) in
+            [("waybar", merge_waybar(&waybar_config)), ("hyprland", merge_hyprland()), ("swaync", merge_swaync())]
+        {
+            if let Err(e) = res {
+                println!("  ERROR: {what}: {e:#}");
+                failed.push(what);
+            }
+        }
+        if !failed.is_empty() {
+            bail!("config merge failed for: {}", failed.join(", "));
+        }
     }
     println!("\ndone. restart waybar / reload hyprland to pick everything up.");
     println!("run `murmurt doctor` to check runtime dependencies.");
+    Ok(())
+}
+
+/// Uninstall one marker-merged file: the exact pre-install backup when
+/// nothing changed since install, otherwise strip our blocks in place.
+fn unmerge_file(
+    path: &Path,
+    expected_from_backup: impl Fn(&str) -> Option<String>,
+    strip: impl Fn(&str) -> Result<String>,
+) -> Result<()> {
+    let current = fs::read_to_string(path)?;
+    let backup = backup_path(path);
+    if let Ok(base) = fs::read_to_string(&backup) {
+        if expected_from_backup(&base).as_deref() == Some(current.as_str()) {
+            write_config(path, &base)?;
+            fs::remove_file(&backup)?;
+            println!("  restored {}", path.display());
+            return Ok(());
+        }
+    }
+    if current.contains("murmur island") {
+        match strip(&current) {
+            Ok(stripped) if stripped != current => {
+                write_config(path, &stripped)?;
+                println!("  stripped marker blocks from {}", path.display());
+            }
+            Ok(_) => {}
+            Err(e) => report_markers(path, &e),
+        }
+    }
+    if backup.exists() {
+        println!("  note: edited since install — pre-install backup kept at {}", backup.display());
+    }
     Ok(())
 }
 
@@ -748,12 +909,12 @@ fn uninstall_swaync() -> Result<()> {
         if backup.exists() {
             let base = fs::read_to_string(&backup)?;
             let expected = if base.contains(".notification.low") && !base.contains(">>> murmur island") {
-                base.clone()
+                Some(base.clone())
             } else {
-                merge_block(&base, SWAYNC_STYLE, "css")
+                merge_block(&base, SWAYNC_STYLE, "css").ok()
             };
-            if current == expected {
-                fs::copy(&backup, &style)?;
+            if expected.as_deref() == Some(current.as_str()) {
+                write_config(&style, &base)?;
                 fs::remove_file(&backup)?;
                 println!("  restored {}", style.display());
                 restored = true;
@@ -764,13 +925,16 @@ fn uninstall_swaync() -> Result<()> {
                 fs::remove_file(&style)?;
                 println!("  removed {}", style.display());
             } else if current.contains(">>> murmur island") {
-                let stripped = strip_block(&current, "css");
-                if stripped.trim().is_empty() {
-                    fs::remove_file(&style)?;
-                    println!("  removed {}", style.display());
-                } else {
-                    fs::write(&style, stripped)?;
-                    println!("  stripped murmur block from {}", style.display());
+                match strip_block(&current, "css") {
+                    Err(e) => report_markers(&style, &e),
+                    Ok(stripped) if stripped.trim().is_empty() => {
+                        fs::remove_file(&style)?;
+                        println!("  removed {}", style.display());
+                    }
+                    Ok(stripped) => {
+                        write_config(&style, &stripped)?;
+                        println!("  stripped murmur block from {}", style.display());
+                    }
                 }
             } else {
                 println!("  note: {} looks hand-maintained — leaving it untouched", style.display());
@@ -782,15 +946,13 @@ fn uninstall_swaync() -> Result<()> {
         let current = fs::read_to_string(&config)?;
         let backup = backup_path(&config);
         let mut restored = false;
-        if backup.exists() {
-            if let Ok(base) = fs::read_to_string(&backup) {
-                if let Ok((expected, _)) = merge_swaync_config(&base) {
-                    if current == expected {
-                        fs::copy(&backup, &config)?;
-                        fs::remove_file(&backup)?;
-                        println!("  restored {}", config.display());
-                        restored = true;
-                    }
+        if let Ok(base) = fs::read_to_string(&backup) {
+            if let Ok((expected, _)) = merge_swaync_config(&base) {
+                if current == expected {
+                    write_config(&config, &base)?;
+                    fs::remove_file(&backup)?;
+                    println!("  restored {}", config.display());
+                    restored = true;
                 }
             }
         }
@@ -801,7 +963,7 @@ fn uninstall_swaync() -> Result<()> {
             } else {
                 match strip_swaync_config(&current) {
                     Ok((stripped, true)) => {
-                        fs::write(&config, stripped)?;
+                        write_config(&config, &stripped)?;
                         println!("  removed murmur visibility rules from {}", config.display());
                         println!("  note: notification-inline-replies was left as-is (it may predate murmur)");
                     }
@@ -823,49 +985,30 @@ pub fn uninstall(waybar_config: Option<String>) -> Result<()> {
             println!("  removed {}", p.display());
         }
     }
-    let svc = home().join(".local/share/dbus-1/services/murmur.player.service");
+    let svc = dbus_service_path();
     if svc.exists() {
         fs::remove_file(&svc)?;
         println!("  removed {}", svc.display());
     }
-    let fontdir = home().join(".local/share/fonts/murmur");
+    let fontdir = font_dir();
     if fontdir.exists() {
         fs::remove_dir_all(&fontdir)?;
         println!("  removed {}", fontdir.display());
+        if let Some(fonts) = fontdir.parent() {
+            let _ = std::process::Command::new("fc-cache").arg("-f").arg(fonts).status();
+        }
     }
 
     for cfg in waybar_configs(&waybar_config) {
-        let content = fs::read_to_string(&cfg)?;
-        let stripped = strip_blocks_in_jsonc(&content);
-        if stripped != content {
-            fs::write(&cfg, stripped)?;
-            println!("  stripped marker blocks from {}", cfg.display());
-        }
+        unmerge_file(&cfg, |base| quietly(|| merge_waybar_config(base).ok()), |c| strip_block(c, "//"))?;
         let css = cfg.with_file_name("style.css");
         if css.exists() {
-            let content = fs::read_to_string(&css)?;
-            let stripped = strip_block(&content, "css");
-            if stripped != content {
-                fs::write(&css, stripped)?;
-                println!("  stripped marker blocks from {}", css.display());
-            }
+            unmerge_file(&css, |base| merge_block(base, &waybar_style_body(), "css").ok(), |c| strip_block(c, "css"))?;
         }
     }
-    for f in [
-        home().join(".config/hypr/hyprland.lua"),
-        home().join(".config/hypr/hyprland.conf"),
-    ] {
-        if !f.exists() {
-            continue;
-        }
-        let content = fs::read_to_string(&f)?;
-        for syntax in ["--", "#"] {
-            let stripped = strip_block(&content, syntax);
-            if stripped != content {
-                fs::write(&f, stripped)?;
-                println!("  stripped marker blocks from {}", f.display());
-                break;
-            }
+    for (path, block, syntax, _, _) in hyprland_targets() {
+        if path.exists() {
+            unmerge_file(&path, |base| merge_block(base, block, syntax).ok(), |c| strip_block(c, syntax))?;
         }
     }
     // The running waybar caches the config in memory — SIGUSR2 is its
@@ -886,14 +1029,18 @@ pub fn uninstall(waybar_config: Option<String>) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .status();
     uninstall_swaync()?;
-    println!("\ndone. restart swaync if it is running. murmurt itself is still in ~/.local/bin — delete it manually if you want it gone.");
+    println!(
+        "\ndone. restart swaync if it is running. murmurt itself is still in ~/.local/bin — delete it manually if you want it gone."
+    );
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::{merge_module_defs, merge_modules_array, merge_swaync_config, strip_swaync_config, swaync_args_paths};
+    use super::{
+        merge_block, merge_modules_array, merge_swaync_config, merge_waybar_config, strip_block, strip_swaync_config,
+        swaync_args_paths, waybar_args_config,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -950,14 +1097,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["control-center-width"], 500);
         assert_eq!(v["timeout"], 12);
-        assert_eq!(
-            v["notification-visibility"]["murmur-mirror"]["override-urgency"],
-            "low"
-        );
-        assert_eq!(
-            v["notification-visibility"]["murmur-mirror"]["desktop-entry"],
-            r"^dev\.murmur/"
-        );
+        assert_eq!(v["notification-visibility"]["murmur-mirror"]["override-urgency"], "low");
+        assert_eq!(v["notification-visibility"]["murmur-mirror"]["desktop-entry"], r"^dev\.murmur/");
         assert_eq!(v["notification-inline-replies"], true);
         assert!(out.contains("\"positionX\": \"right\""), "formatting outside the insertion survived: {out}");
     }
@@ -971,8 +1112,10 @@ mod tests {
         let (out, changed) = merge_swaync_config(input).unwrap();
         assert!(changed);
         serde_json::from_str::<serde_json::Value>(&out).unwrap();
-        assert!(out.starts_with("{
-  \"positionX\": \"right\","));
+        assert!(out.starts_with(
+            "{
+  \"positionX\": \"right\","
+        ));
         assert_eq!(out.matches("\"murmur-mirror\"").count(), 1);
     }
 
@@ -1029,7 +1172,7 @@ mod tests {
     "modules-right": ["network"]
 }
 "#;
-        let merge = |c: &str| merge_modules_array(&merge_module_defs(c));
+        let merge = |c: &str| merge_waybar_config(c).unwrap();
         let once = merge(cfg);
         let twice = merge(&once);
         assert_eq!(once, twice, "install must be idempotent, not rewrite/churn configs");
@@ -1072,4 +1215,65 @@ mod tests {
         assert_eq!(v["notification-inline-replies"], true);
     }
 
+    #[test]
+    fn unpaired_open_marker_never_eats_the_rest_of_the_file() {
+        let conf = "monitor=,preferred,auto,1\n# >>> murmur island\nold\nbind = SUPER, Q, killactive\n";
+        assert!(merge_block(conf, "new", "#").is_err());
+        assert!(strip_block(conf, "#").is_err());
+    }
+
+    #[test]
+    fn stray_or_nested_markers_are_rejected() {
+        assert!(strip_block("a\n/* <<< murmur island */\nb\n", "css").is_err());
+        let nested = "# >>> murmur island\n# >>> murmur island\nx\n# <<< murmur island\n";
+        assert!(merge_block(nested, "new", "#").is_err());
+    }
+
+    #[test]
+    fn paired_markers_still_merge_and_strip() {
+        let conf = "a\n# >>> murmur island\nold\n# <<< murmur island\nb\n";
+        assert_eq!(merge_block(conf, "new", "#").unwrap(), "a\n# >>> murmur island\nnew\n# <<< murmur island\nb\n");
+        assert_eq!(strip_block(conf, "#").unwrap(), "a\nb\n");
+    }
+
+    #[test]
+    fn multi_bar_config_gets_defs_and_reference_in_every_bar() {
+        let cfg = r#"[
+  { "output": "DP-1", "modules-left": ["clock"] },
+  { "output": "HDMI-A-1", "modules-left": ["clock"] }
+]
+"#;
+        let out = merge_waybar_config(cfg).unwrap();
+        assert!(crate::jsonc::valid_jsonc(&out), "invalid: {out}");
+        assert_eq!(out.matches("\"custom/murmur-status\": {").count(), 2, "{out}");
+        assert_eq!(out.matches("\"group/murmur\"\n").count(), 2, "{out}");
+        assert_eq!(merge_waybar_config(&out).unwrap(), out, "re-merge must be byte-stable");
+        assert_eq!(strip_block(&out, "//").unwrap().matches("murmur").count(), 0);
+    }
+
+    #[test]
+    fn waybar_config_arg_forms() {
+        assert_eq!(waybar_args_config(&["waybar", "-c", "/a.jsonc"]), Some(PathBuf::from("/a.jsonc")));
+        assert_eq!(waybar_args_config(&["waybar", "--config=/b.jsonc", "-s", "x"]), Some(PathBuf::from("/b.jsonc")));
+        assert_eq!(waybar_args_config(&["waybar", "-l", "debug"]), None);
+    }
+
+    #[test]
+    fn dbus_service_has_no_placeholder_or_foreign_home() {
+        let svc = super::dbus_service_text();
+        assert!(!svc.contains("@BIN@") && !svc.contains("/home/kolo"), "{svc}");
+        assert!(svc.contains("/.local/bin/murmur-player.py --daemon"));
+    }
+
+    #[test]
+    fn swaync_key_present_only_as_a_value_is_still_added() {
+        let input = r#"{
+  "notification-visibility": {
+    "mine": { "state": "ignored", "app-name": "murmur-mirror" }
+  }
+}"#;
+        let (out, _) = merge_swaync_config(input).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(v["notification-visibility"]["murmur-mirror"].is_object(), "{out}");
+    }
 }

@@ -70,10 +70,7 @@ pub fn scan(text: &str) -> Scan<'_> {
 impl<'a> Scan<'a> {
     /// Byte position right after the root object's opening brace.
     pub fn root_open(&self) -> Option<usize> {
-        self.structural
-            .first()
-            .filter(|(_, c)| *c == b'{')
-            .map(|(pos, _)| pos + 1)
+        self.structural.first().filter(|(_, c)| *c == b'{').map(|(pos, _)| pos + 1)
     }
 
     /// Does the root object have any keys? i.e. is the next structural
@@ -136,9 +133,7 @@ impl<'a> Scan<'a> {
         let colon = after.find(':')?;
         let brace_rel = after[colon..].find('{')?;
         let brace_abs = keypos + colon + brace_rel;
-        let nonempty = next_meaningful_byte(self.text, brace_abs + 1)
-            .map(|(_, c)| c != b'}')
-            .unwrap_or(false);
+        let nonempty = next_meaningful_byte(self.text, brace_abs + 1).map(|(_, c)| c != b'}').unwrap_or(false);
         Some((brace_abs + 1, nonempty))
     }
 
@@ -152,13 +147,40 @@ impl<'a> Scan<'a> {
         self.matching_close(brace_abs, b'}')
     }
 
+    /// `(open, close)` byte positions of every object directly inside a
+    /// root array — waybar's multi-bar config form.
+    pub fn root_array_objects(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if !matches!(self.structural.first(), Some((_, b'['))) {
+            return out;
+        }
+        let mut depth = 0i32;
+        let mut start = None;
+        for &(pos, c) in &self.structural {
+            match c {
+                b'[' | b'{' => {
+                    depth += 1;
+                    if depth == 2 && c == b'{' {
+                        start = Some(pos);
+                    }
+                }
+                b']' | b'}' => {
+                    if depth == 2 && c == b'}' {
+                        if let Some(s) = start.take() {
+                            out.push((s, pos));
+                        }
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Position of the root object's closing brace.
     pub fn root_close(&self) -> Option<usize> {
-        let (open, _) = self
-            .structural
-            .first()
-            .filter(|(_, c)| *c == b'{')
-            .copied()?;
+        let (open, _) = self.structural.first().filter(|(_, c)| *c == b'{').copied()?;
         self.matching_close(open, b'}')
     }
 
