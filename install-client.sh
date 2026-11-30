@@ -118,6 +118,12 @@ for _a in "$@"; do
     esac
 done
 [ -z "$_need" ] || { usage >&2; die "$_need needs a value"; }
+# --yes is ours alone: drop it so `--yes` by itself still means "no pairing args"
+_n=$#
+for _a in "$@"; do
+    case "$_a" in --yes|-y) ;; *) set -- "$@" "$_a" ;; esac
+done
+shift "$_n"
 
 # rc_ok PROMPT — shell rc edits: asked on a tty, need --yes without one
 rc_ok() {
@@ -484,7 +490,6 @@ if [ $# -gt 0 ]; then
     for a in "$@"; do
         case "$a" in
             --serverless) serverless=yes ;;
-            --yes|-y) ;;
             *) set -- "$@" "$a" ;;
         esac
     done
