@@ -504,10 +504,12 @@ def clip_live():
 
 
 # --- screen ------------------------------------------------------------------
-# ▯ — a standing rectangle, the phone silhouette in the bar. Hidden
-# unless a phone is online; dim while idle, breathing accent while a
-# mirror actually streams. Click opens the viewer window — starting
-# the mirror is the button inside it (or the phone's dashboard card).
+# "mirror" — a word, like the rest of the island (no glyph lottery).
+# Always visible while the daemon is reachable: the entry point into
+# the feature must not vanish exactly when you want to start it —
+# the phone being offline is information, not a reason to hide.
+# Dim fg while idle, breathing accent while a mirror streams.
+# Click opens the viewer; the start button lives inside it.
 
 SCREEN_POLL = 2.0
 
@@ -525,18 +527,20 @@ def screen_status_fetch() -> bool | None:
         return None
 
 
-def screen_frame(streaming: bool, now: float) -> dict:
+def screen_frame(streaming: bool, phone_online: bool, now: float) -> dict:
     bg, fg, accent = theme_colors()
-    dim = _mix(bg, fg, 0.55)
     if streaming:
         k = (math.sin(now * 3.0) + 1) / 2
-        col = _hex(_mix(dim, accent, k))
+        col = _hex(_mix(_mix(bg, fg, 0.55), accent, k))
         tip = "phone screen is streaming"
-    else:
-        col = _hex(dim)
+    elif phone_online:
+        col = _hex(_mix(bg, fg, 0.55))
         tip = "no mirror streaming"
+    else:
+        col = _hex(_mix(bg, fg, 0.35))
+        tip = "phone offline — a started mirror waits for it"
     tip += "\n\nclick — open the viewer (start button lives inside)"
-    return {"text": f'<span foreground="{col}">▯</span>',
+    return {"text": f'<span foreground="{col}">mirror</span>',
             "class": "screen", "tooltip": tip}
 
 
@@ -545,18 +549,16 @@ def screen_live():
     while True:
         now = time.time()
         st = murmur_state()
-        phone_online = bool(
-            st and any(x.get("kind") == "phone" and x.get("online")
-                       for x in st["peers"])
-        )
-        if not phone_online:
+        if st is None:
             print(json.dumps({"text": "", "class": "hidden", "tooltip": ""},
                              ensure_ascii=False), flush=True)
             time.sleep(1.0)
             continue
+        phone_online = any(x.get("kind") == "phone" and x.get("online")
+                           for x in st["peers"])
         if now - stream["at"] >= SCREEN_POLL:
             stream.update(v=bool(screen_status_fetch()), at=now)
-        print(json.dumps(screen_frame(stream["v"], now),
+        print(json.dumps(screen_frame(stream["v"], phone_online, now),
                          ensure_ascii=False), flush=True)
         time.sleep(0.25)
 
