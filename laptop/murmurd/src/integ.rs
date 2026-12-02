@@ -288,7 +288,7 @@ mod tests {
         assert!(r.contains_key(&DeviceId([9; 8])) && r.contains_key(&DeviceId([11; 8])));
     }
 
-    // ---- transport failover (F-10/F-11 in FLOWS.md) ------------------
+    // ---- transport failover (F-10/F-11) ------------------
 
     #[test]
     fn dial_guards_revoked_direction_rate_limit_and_winner_link() {

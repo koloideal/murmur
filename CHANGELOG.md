@@ -5,6 +5,53 @@ commits that shipped in each release.
 
 ## [Unreleased]
 
+## [1.0.0-alpha] — 2026-12-02
+
+### Added
+- Transport failover candidate sets: each peer remembers up to four
+  dial addresses — the validated link's real remote addr sits at the
+  front, beacon/pair hints queue behind as alternates. Losing a link
+  emits dial hints for the whole set at once, connects race in parallel,
+  and the rate limit moved to per (peer, addr) — a dead transport can't
+  pace the live one.
+- Mesh hardening: dial-queue stall fix, self-echo/owner guards,
+  VPN-proof phone dials, direct pair fallback, proven-rendezvous hints,
+  transit liveness, media rebind.
+- Transit latency: forwarded LanPing rides the mesh, so
+  `murmurctl devices` and the phone's family card show ms for members
+  reachable only through a sibling.
+- Leaving goodbye + media staleness: islands stop lying about dead
+  phones — a departing member says so, and stale media state dies with
+  the link instead of lingering.
+- Test coverage freeze: relay wire tests, dial guards, pairing,
+  flap settle, Kotlin dedupe — plus relay wire-level TCP+WS coverage.
+- Player popup opens on the monitor the click came from; waybar fully
+  restarts when island fonts postdate its process (fontconfig caches
+  per-process); murmurt self-install is an atomic rename.
+- `murmurd`/`murmurctl`/`murmurt` safe `--help`/`--version`, installer
+  flags and non-tty safety, pairing/doctor/island fixes.
+- murmurt: refuses broken markers, atomic writes, multi-bar waybar
+  merge, portable D-Bus service generation.
+- Docs rebuild: README as a landing page in EN+RU, reference split into
+  `docs/` with a reading-order index, visual pairing walkthrough with
+  real captures, the Android app reference, gruvbox banner + launcher
+  icon in the app's own palette.
+- ci: shellcheck gates every `*.sh` on PRs and main.
+
+### Fixed
+- Mesh latency is honest ICMP semantics: every member answers a flooded
+  LanPing with a LanPong *addressed* to the pinger, the mesh routes it
+  back, and only the pinger measures — `now - ts` off its own echoed ts
+  on its own clock, no cross-clock subtraction.
+- Android: transit-reachable members no longer show as offline —
+  `lastHeard` marks any valid frame within 30 s, same rule the daemon's
+  devices table already used.
+- The dbus-service test no longer hardcodes one developer's home as the
+  "foreign" marker — it asserts the Exec path builds from the current
+  machine's home, so the suite passes on the maintainer's own box.
+
+## [0.5.7] — 2026-11-28
+
 ### Added
 - `murmurd join` is the new name of `murmurd pair` (kept as a hidden
   alias) — joins the family; `murmurctl pair` stays the inviter-side
@@ -18,40 +65,71 @@ commits that shipped in each release.
   inviter remembers the joiner's pair-socket address and nudges the
   dialer through its boot window. A fresh join links even where
   discovery broadcast can never pass (host firewalls, AP isolation).
-- `murmurd join --code CODE --server HOST[:PORT]` — direct dial to the
-  inviter's pair listener, bypassing LAN broadcast entirely (AP
-  isolation, filtered subnets). `tcp://` prefix and bare host accepted.
+
+## [0.5.6] — 2026-11-28
+
+### Added
+- Notification interaction: click-to-open, action buttons, inline
+  replies — swaync assets enable inline replies with styled actions and
+  a bigger reply field; noise buttons removed, popups live longer.
+- Clipboard: sync clears — "I erased it" now erases everywhere.
+- Dashboard wave: inhales once per real event; ghost packets — dimmer
+  wave pieces leaping upward, single-crest ghosts pinned to the
+  baseline.
+- Onboarding cycle-2: welcome screen, first-run hints, proto-mismatch
+  and zombie surfacing.
+- Pairing resilience + serverless family management.
+- UX audit groups: share queue consistency, duplicate-app detection,
+  lifecycle honesty.
+
+### Fixed
+- Clipboard never drops traffic for lack of an active node.
+- LAN link-death logs are attributable — direction and peer on every
+  loss.
+- Presence tests match tiered election semantics; apk versioning,
+  swipe debounce, media-notification filter.
+- ci: version stamping — single quotes ate the shell expansion.
+
+## [0.5.5] — 2026-11-27
+
+### Fixed
+- LAN: deterministic tie-break, and the winner socket is no longer
+  starved.
+- install: swaync restart preserves argv; island modules append at the
+  array end; the island runtime activates at the end of install —
+  daemons, waybar, swaync.
+
+## [0.5.4] — 2026-11-27
+
+### Fixed
+- Serverless pairing never completed — a coroutineScope child leak on
+  Android kept the pair flow open forever.
+
+## [0.5.3] — 2026-11-27
+
+Version-stamping re-release of 0.5.2 — no functional changes.
+
+## [0.5.2] — 2026-11-27
+
+### Fixed
+- uninstall: reloads waybar + hyprland after stripping island markers,
+  and kills a surviving daemon instead of trusting systemctl blindly.
+- murmurt: swaync css merge idempotency; doctor covers the swipe/toggle
+  scripts.
+- UI relocatability gaps closed — everything reproduces from the repo.
+
+## [0.5.1] — 2026-11-27
+
+### Added
+- `murmurd pair --server HOST[:PORT]` — direct dial to the inviter's
+  pair listener, bypassing LAN broadcast entirely (AP isolation,
+  filtered subnets). `tcp://` prefix and bare host accepted.
 - `murmurctl invite` prints the direct-dial fallback for serverless.
 - Beacon wait heartbeats every 15 s with the fallback hint instead of
   a silent 2-minute hang; connect to the inviter has a 10 s timeout.
-- Transport failover candidate sets: each peer remembers up to four
-  dial addresses — the validated link's real remote addr sits at the
-  front, beacon/pair hints queue behind as alternates
-  (`lan_addrs.json` list form; the old flat `{id: "addr"}` still
-  loads). Losing a link emits dial hints for the whole set at once,
-  connects race in parallel in their own tasks, and the rate limit
-  moved to per (peer, addr) — a dead transport can't pace the live
-  one. Verified live: killing `adb`'s transport dropped the phone
-  link instantly and the restored forward re-linked 5 s later with
-  no user action.
-- `FLOWS.md` at the repo root pins every user flow — pairing,
-  transport failover, transit, multi-laptop-one-phone, revocation —
-  for serverless and serverful families, with the live-run matrix.
+- install-client: linear join flow — one input, smart dispatch.
 
 ### Fixed
-- Mesh latency is honest ICMP semantics now: every member answers a
-  flooded LanPing with a LanPong *addressed* to the pinger
-  (`to = Route::Device`), the mesh routes it back transit or direct,
-  and only the pinger measures — `now - ts` off its own echoed ts on
-  its own clock, no cross-clock subtraction (the first attempt stamped
-  `now - ping.ts` and NTP skew floored it to a bogus 0 ms). Pongs in
-  transit are never stamped. `murmurctl devices` and the phone's
-  family card show ms for members reachable only through a sibling —
-  verified live: phone→comp transit 19 ms, comp→phone transit 16 ms.
-- Android: transit-reachable members no longer show as offline in
-  the device list — `lastHeard` marks any valid frame within 30 s
-  (the phone's flooded pings), same rule the daemon's `devices`
-  table already used.
 - Second `murmurctl invite` inside the invite TTL died with
   "pair port busy": the serverless pair listener is now bound once at
   daemon start and lives permanently.
@@ -61,10 +139,9 @@ commits that shipped in each release.
 - Unconfigured installs crash-looped: the user unit now carries
   `ConditionPathExists` on config.toml and skips quietly until paired.
 - install-client: skips the join flow entirely when config.toml
-  already exists (provision would refuse the overwrite anyway), the
-  relay question accepts the inviter's ip[:port], and declining the
-  firewall offer now names what breaks (discovery, phone links,
-  serverless pairing).
+  already exists, the relay question accepts the inviter's ip[:port],
+  and declining the firewall offer now names what breaks (discovery,
+  phone links, serverless pairing).
 
 ## [0.5.0] — 2026-11-27
 

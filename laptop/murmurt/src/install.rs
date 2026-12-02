@@ -1322,7 +1322,10 @@ mod tests {
     #[test]
     fn dbus_service_has_no_placeholder_or_foreign_home() {
         let svc = super::dbus_service_text();
-        assert!(!svc.contains("@BIN@") && !svc.contains("/home/kolo"), "{svc}");
+        // foreign-home protection: the Exec path must be built from THIS
+        // machine's home — hardcoding any one developer's home fails here
+        let home = super::home().to_string_lossy().to_string();
+        assert!(!svc.contains("@BIN@") && svc.contains(&home), "{svc}");
         assert!(svc.contains("/.local/bin/murmur-player.py --daemon"));
     }
 

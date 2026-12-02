@@ -1,7 +1,7 @@
 ![murmur](docs/assets/murmur-banner.png)
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)
-![Kotlin](https://img.shields.io/badge/kotlin-2.1-blue)
+![Kotlin](https://img.shields.io/badge/kotlin-2.4-blue)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Device continuity для Android и Linux — encrypted, self-hosted и blazingly fast, written in Rust 🦀.**
