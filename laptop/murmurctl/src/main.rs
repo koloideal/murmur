@@ -759,11 +759,49 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Screen => {
+            // Toggle semantics for the island widget: if a viewer window
+            // is already open, this click closes it — and ONLY the window.
+            // No stop line: the capture keeps running on the phone, the
+            // daemon keeps the GOP replay warm, and reopening is instant.
+            // Stopping the mirror itself is the viewer's own ctrl+q.
+            let mut viewers = vec![];
+            if let Ok(proc) = std::fs::read_dir("/proc") {
+                for ent in proc.flatten() {
+                    let pid = ent.file_name().to_string_lossy().to_string();
+                    if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                        continue;
+                    }
+                    if let Ok(exe) = std::fs::read_link(ent.path().join("exe")) {
+                        if exe.file_name().is_some_and(|f| f == "murmur-screen") {
+                            if let Ok(pid) = pid.parse::<u32>() {
+                                viewers.push(pid);
+                            }
+                        }
+                    }
+                }
+            }
+            if !viewers.is_empty() {
+                for pid in viewers {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                }
+                return Ok(());
+            }
             // exec, not spawn: the viewer IS the rest of this process —
             // no zombie ctl hanging around while the window is open.
+            // Resolve the sibling of this very binary first: waybar and
+            // other session-spawned launchers run with a bare PATH that
+            // has no ~/.local/bin, while the installer always drops the
+            // two binaries into the same directory.
             use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new("murmur-screen").exec();
-            Err(err).context("exec murmur-screen — is the binary on PATH?")
+            let sibling = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("murmur-screen")))
+                .filter(|p| p.is_file());
+            let target = sibling
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "murmur-screen".to_string());
+            let err = std::process::Command::new(target).exec();
+            Err(err).context("exec murmur-screen — is the binary installed?")
         }
         Cmd::Dial { addr } => {
             let p = Paint::new();

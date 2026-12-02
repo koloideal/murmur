@@ -532,15 +532,18 @@ def screen_frame(streaming: bool, phone_online: bool, now: float) -> dict:
     if streaming:
         k = (math.sin(now * 3.0) + 1) / 2
         col = _hex(_mix(_mix(bg, fg, 0.55), accent, k))
+        word = "on"
         tip = "phone screen is streaming"
     elif phone_online:
         col = _hex(_mix(bg, fg, 0.55))
+        word = "off"
         tip = "no mirror streaming"
     else:
         col = _hex(_mix(bg, fg, 0.35))
+        word = "off"
         tip = "phone offline — a started mirror waits for it"
     tip += "\n\nclick — open the viewer (start button lives inside)"
-    return {"text": f'<span foreground="{col}">mirror</span>',
+    return {"text": f'<span foreground="{col}">mirror {word}</span>',
             "class": "screen", "tooltip": tip}
 
 

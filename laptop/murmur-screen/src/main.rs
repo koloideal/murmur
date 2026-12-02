@@ -11,7 +11,7 @@ use eframe::egui;
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use serde_json::json;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -30,6 +30,112 @@ struct FrameImage {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
+    /// Phone wallclock at the encoder output — the zero point of the
+    /// pipeline. 0 for config/replay frames without telemetry.
+    ts: u64,
+}
+
+
+// Gruvbox dark — the same palette the Android app uses (mobile/…/Theme.kt),
+// so the viewer reads as the same product, not a stock egui demo.
+mod gb {
+    use eframe::egui::Color32;
+    pub const BG0H: Color32 = Color32::from_rgb(0x1D, 0x20, 0x21);
+    pub const BG0: Color32 = Color32::from_rgb(0x28, 0x28, 0x28);
+    pub const BG1: Color32 = Color32::from_rgb(0x3C, 0x38, 0x36);
+    pub const BG2: Color32 = Color32::from_rgb(0x50, 0x49, 0x45);
+    pub const FG1: Color32 = Color32::from_rgb(0xEB, 0xDB, 0xB2);
+    pub const FG4: Color32 = Color32::from_rgb(0xA8, 0x99, 0x84);
+    pub const GRAY: Color32 = Color32::from_rgb(0x92, 0x83, 0x74);
+    pub const YELLOW: Color32 = Color32::from_rgb(0xFA, 0xBD, 0x2F);
+}
+
+fn unbounded(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("unbounded".into()))
+}
+
+/// The window is the phone — its real physical size, not a convenient
+/// round number. The panel reports true density over adb (409.4×409.9
+/// dpi for 1080×2340), so the mirrored screen lands on the laptop panel
+/// at the same millimetres it occupies in your hand.
+const PHONE_W_MM: f32 = 1080.0 / 409.43 * 25.4;
+const PHONE_H_MM: f32 = 2340.0 / 409.90 * 25.4;
+const PHONE_ASPECT: f32 = 1080.0 / 2340.0;
+
+/// px-per-mm of the panel this window opens on, asked from the running
+/// compositor — hardcoding a laptop DPI would defeat the point. Fallback
+/// is this machine's eDP-1 (1920×1080 over 340×190mm).
+fn monitor_px_per_mm() -> (f32, f32) {
+    let fallback = (1920.0 / 340.0, 1080.0 / 190.0);
+    let out = std::process::Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output();
+    let Ok(out) = out else { return fallback };
+    let Ok(monitors) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return fallback;
+    };
+    let Some(m) = monitors.as_array().and_then(|a| a.first()) else {
+        return fallback;
+    };
+    let (w, h, mw, mh) = (
+        m["width"].as_f64().unwrap_or(0.0) as f32,
+        m["height"].as_f64().unwrap_or(0.0) as f32,
+        m["physicalWidth"].as_f64().unwrap_or(0.0) as f32,
+        m["physicalHeight"].as_f64().unwrap_or(0.0) as f32,
+    );
+    if mw <= 0.0 || mh <= 0.0 {
+        return fallback;
+    }
+    (w / mw, h / mh)
+}
+
+/// Inner window size: the phone screen at true scale plus the chrome
+/// around it — wordmark strip, uniform margins, the input bar.
+fn window_size() -> (f32, f32) {
+    let (px_x, px_y) = monitor_px_per_mm();
+    let video_w = PHONE_W_MM * px_x;
+    let video_h = PHONE_H_MM * px_y;
+    // chrome: 64 wordmark + 18+29 margins + ~76 input bar, sides 18+18
+    (video_w + 36.0 + 8.0, video_h + 64.0 + 29.0 + 76.0)
+}
+
+fn setup_style(ctx: &egui::Context) {
+    // Fonts bundled with the Android app — Unbounded for display,
+    // Onest for text; OFL-licensed, shipped in mobile/…/res/font.
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "onest".into(),
+        egui::FontData::from_static(include_bytes!("../assets/onest.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "unbounded".into(),
+        egui::FontData::from_static(include_bytes!("../assets/unbounded.ttf")).into(),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "onest".into());
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("unbounded".into()), vec!["unbounded".into()]);
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = gb::BG0H;
+    v.window_fill = gb::BG0H;
+    v.extreme_bg_color = gb::BG1;
+    v.faint_bg_color = gb::BG0;
+    v.widgets.noninteractive.bg_fill = gb::BG0;
+    v.widgets.noninteractive.fg_stroke.color = gb::FG1;
+    v.widgets.inactive.bg_fill = gb::BG1;
+    v.widgets.inactive.fg_stroke.color = gb::FG1;
+    v.widgets.hovered.bg_fill = gb::BG2;
+    v.widgets.hovered.fg_stroke.color = gb::FG1;
+    v.widgets.active.bg_fill = gb::BG2;
+    v.widgets.active.fg_stroke.color = gb::FG1;
+    v.selection.bg_fill = gb::BG2;
+    ctx.set_visuals(v);
 }
 
 fn sock_path() -> PathBuf {
@@ -64,116 +170,376 @@ fn main() -> anyhow::Result<()> {
     let stream = UnixStream::connect(sock_path()).context(
         "connect murmur-screen.sock — is murmurd running? (start the phone mirror first)",
     )?;
-    let writer_stream = stream.try_clone()?;
+    // One shared writer behind a mutex — input lines are tiny and the
+    // socket is local, so direct writes never stall the GUI; and the
+    // exit path can flush the final stop line synchronously, which a
+    // detached writer thread could never guarantee.
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
 
     let geometry = Arc::new(Mutex::new(Geometry::default()));
     let (frame_tx, frame_rx) = mpsc::channel::<FrameImage>();
-    let (cmd_tx, cmd_rx) = mpsc::channel::<serde_json::Value>();
+    // Render-queue depth shared as a counter — std channels expose no
+    // len(), and the decode loop needs it for pre-conversion drops.
+    let render_depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    // Reader/decoder: the phone emits one H.264 access unit per line. The
-    // daemon replays the current GOP on connect, so decoding can start
-    // without touching the phone again.
+    // Reader and decoder are separate threads joined by an UNBOUNDED,
+    // strictly-ordered channel — and nothing may ever evict an encoded
+    // frame from it. H.264 P-frames form a reference chain: dropping
+    // one pre-decode corrupts every frame until the next keyframe,
+    // which is exactly what reduced the render rate to the 2s GOP
+    // interval (measured: 2fps at 120fps input). Conflation is only
+    // correct AFTER decode — the render side keeps the latest decoded
+    // image and discards the rest. Ordering no longer needs a separate
+    // config lane: config frames arrive in the same ordered stream.
+    use murmur_proto::media::MediaFrame;
+    let (wire_tx, wire_rx) = mpsc::channel::<MediaFrame>();
+    // RGBA buffer pool: the decoder fills a buffer and hands ownership
+    // to the render side, which returns it here after use — 3MB of
+    // alloc churn per frame becomes zero steady-state allocation.
+    let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
     {
         let geometry = geometry.clone();
         std::thread::spawn(move || {
-            let mut decoder = match Decoder::new() {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("decoder init failed: {e}");
-                    return;
+            // Length-prefixed framing, demux by magic: binary media is
+            // the hot path and never touches a JSON parser; control
+            // payloads stay JSON — rare and tiny.
+            let mut r = BufReader::new(stream);
+            loop {
+                let mut lenbuf = [0u8; 4];
+                if r.read_exact(&mut lenbuf).is_err() {
+                    break;
                 }
-            };
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { break };
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                match v["type"].as_str().unwrap_or("") {
-                    "state" => {
-                        *geometry.lock().unwrap() = Geometry {
-                            display_w: v["display_w"].as_u64().unwrap_or(0) as u32,
-                            display_h: v["display_h"].as_u64().unwrap_or(0) as u32,
-                            capture_w: v["capture_w"].as_u64().unwrap_or(0) as u32,
-                            capture_h: v["capture_h"].as_u64().unwrap_or(0) as u32,
-                        };
+                let len = u32::from_le_bytes(lenbuf) as usize;
+                if len > 8 * 1024 * 1024 {
+                    break;
+                }
+                let mut payload = vec![0u8; len];
+                if r.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if MediaFrame::is_media(&payload) {
+                    if let Some((mf, _)) = MediaFrame::decode(&payload) {
+                        let _ = wire_tx.send(mf);
                     }
-                    "frame" => {
-                        let Some(b64) = v["data"].as_str() else { continue };
-                        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-                            continue;
-                        };
-                        if let Ok(Some(yuv)) = decoder.decode(&bytes) {
-                            let (w, h) = yuv.dimensions();
-                            let mut rgba = vec![0u8; yuv.rgba8_len()];
-                            yuv.write_rgba8(&mut rgba);
-                            let _ = frame_tx.send(FrameImage { width: w, height: h, rgba });
-                        }
-                    }
-                    _ => {}
+                    continue;
+                }
+                let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) else { continue };
+                if v["type"].as_str().unwrap_or("") == "state" {
+                    *geometry.lock().unwrap() = Geometry {
+                        display_w: v["display_w"].as_u64().unwrap_or(0) as u32,
+                        display_h: v["display_h"].as_u64().unwrap_or(0) as u32,
+                        capture_w: v["capture_w"].as_u64().unwrap_or(0) as u32,
+                        capture_h: v["capture_h"].as_u64().unwrap_or(0) as u32,
+                    };
                 }
             }
         });
     }
+    {
+        let render_depth = render_depth.clone();
+        let fir_writer = writer.clone();
+        std::thread::spawn(move || {
+        let mut decoder = match Decoder::new() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("decoder init failed: {e}");
+                return;
+            }
+        };
+        // UDP made ordering the receiver's problem: datagrams overtake
+        // each other, and treating a reorder as loss would fire FIR
+        // storms on a healthy stream. So this is a jitter buffer, not a
+        // gate: out-of-order frames wait briefly for their missing
+        // predecessors; only a gap that outlives the grace is LOSS —
+        // chain broken, FIR fired, skip to the next keyframe. Encoded
+        // frames are still never dropped before decode otherwise: the
+        // reference chain is sacred.
+        let mut expect_seq: Option<u64> = None;
+        let mut pending: std::collections::BTreeMap<u64, (MediaFrame, Instant)> =
+            std::collections::BTreeMap::new();
+        let mut decode_total = std::time::Duration::ZERO;
+        let mut decode_count = 0u32;
+        let mut ok_out = 0u32;
+        let mut ok_none = 0u32;
+        let mut errs = 0u32;
+        let mut skips = 0u32;
 
-    // Writer: GUI events become tiny JSON lines; the daemon maps them onto
-    // ScreenCommand envelopes for the phone.
-    std::thread::spawn(move || {
-        let mut w = writer_stream;
-        for cmd in cmd_rx {
-            let mut line = serde_json::to_string(&cmd).unwrap_or_default();
-            line.push('\n');
-            if w.write_all(line.as_bytes()).is_err() {
-                break;
+        // One frame into the decoder + render channel. Statistics live
+        // here because this is the only place frames are consumed.
+        macro_rules! emit {
+            ($f:expr) => {{
+                let f = &$f;
+                let t0 = Instant::now();
+                let out = decoder.decode(&f.payload);
+                decode_total += t0.elapsed();
+                decode_count += 1;
+                match &out {
+                    Ok(Some(_)) => ok_out += 1,
+                    Ok(None) => ok_none += 1,
+                    Err(_) => errs += 1,
+                }
+                if let Ok(Some(yuv)) = out {
+                    if render_depth.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+                        let (w, h) = yuv.dimensions();
+                        let need = yuv.rgba8_len();
+                        let mut buf = pool_rx.try_recv().unwrap_or_default();
+                        buf.clear();
+                        buf.resize(need, 0u8);
+                        yuv.write_rgba8(&mut buf);
+                        let img = FrameImage { width: w, height: h, rgba: buf, ts: f.ts };
+                        if frame_tx.send(img).is_ok() {
+                            render_depth.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                if decode_count >= 240 {
+                    if let Ok(mut log) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/murmur-screen-decode.log")
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            log,
+                            "decoder: {:.1}ms/frame over {} — out {} buffered {} err {} skips {}",
+                            decode_total.as_secs_f64() * 1000.0 / decode_count as f64,
+                            decode_count, ok_out, ok_none, errs, skips
+                        );
+                    }
+                    decode_total = std::time::Duration::ZERO;
+                    decode_count = 0;
+                    ok_out = 0;
+                    ok_none = 0;
+                    errs = 0;
+                    skips = 0;
+                }
+            }};
+        }
+
+        // Loss declaration: the chain is broken past repair — fire FIR
+        // and either restart from a keyframe already waiting in the
+        // jitter buffer or go dark until one arrives.
+        macro_rules! declare_loss {
+            () => {{
+                write_frame(&fir_writer, br#"{"type":"keyframe"}"#);
+                let restart = pending.iter().find(|(_, (f, _))| f.key).map(|(s, _)| *s);
+                match restart {
+                    Some(seq) => {
+                        expect_seq = Some(seq);
+                    }
+                    None => {
+                        pending.clear();
+                        expect_seq = None;
+                    }
+                }
+            }};
+        }
+
+        loop {
+            // Bounded wait: the jitter buffer's grace expiry needs a
+            // timer even when no traffic arrives.
+            let f = match wire_rx.recv_timeout(std::time::Duration::from_millis(30)) {
+                Ok(f) => Some(f),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if let Some(f) = f {
+                if f.config {
+                    let _ = decoder.decode(&f.payload);
+                    continue;
+                }
+                match expect_seq {
+                    // Chain dark — only a keyframe restarts it.
+                    None => {
+                        if f.key {
+                            expect_seq = Some(f.seq.wrapping_add(1));
+                            emit!(f);
+                        } else {
+                            skips += 1;
+                        }
+                    }
+                    Some(exp) => {
+                        if f.seq < exp {
+                            // Late straggler of a reorder — already
+                            // accounted for; dropping it is not loss.
+                        } else if f.key && f.seq >= exp {
+                            // A keyframe resynchronizes everything —
+                            // always welcome, chain intact or not.
+                            expect_seq = Some(f.seq.wrapping_add(1));
+                            emit!(f);
+                            // Anything held that the key obsoletes is junk now.
+                            pending.retain(|s, _| *s >= expect_seq.unwrap());
+                        } else if f.seq == exp {
+                            expect_seq = Some(exp.wrapping_add(1));
+                            emit!(f);
+                        } else {
+                            // Out of order — hold briefly. UDP reorders;
+                            // reordered is not lost.
+                            pending.insert(f.seq, (f, Instant::now()));
+                        }
+                        // Drain everything that became contiguous.
+                        while let Some(exp) = expect_seq {
+                            if let Some((nf, _)) = pending.remove(&exp) {
+                                expect_seq = Some(exp.wrapping_add(1));
+                                emit!(nf);
+                            } else {
+                                break;
+                            }
+                        }
+                        // Loss detection: gap too deep to be reorder, or
+                        // the oldest hold outlived its grace.
+                        if let Some(exp) = expect_seq {
+                            let too_deep = pending.keys().next().is_some_and(|s| *s >= exp + 3);
+                            let too_old = pending
+                                .values()
+                                .next()
+                                .is_some_and(|(_, at)| at.elapsed().as_millis() > 60);
+                            if too_deep || too_old {
+                                declare_loss!();
+                                // The restart may already be contiguous.
+                                while let Some(exp) = expect_seq {
+                                    if let Some((nf, _)) = pending.remove(&exp) {
+                                        expect_seq = Some(exp.wrapping_add(1));
+                                        emit!(nf);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Idle tick: grace expiry does not wait for traffic.
+                if expect_seq.is_some()
+                    && pending.values().next().is_some_and(|(_, at)| at.elapsed().as_millis() > 60)
+                {
+                    declare_loss!();
+                }
             }
         }
-    });
+        });
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("murmur screen")
-            .with_inner_size([540.0, 960.0]),
+            .with_inner_size({
+                let (w, h) = window_size();
+                [w, h]
+            }),
         ..Default::default()
     };
     eframe::run_native(
         "murmur-screen",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            setup_style(&cc.egui_ctx);
             Ok(Box::new(ScreenApp {
                 frame_rx,
-                cmd_tx,
+                pool_tx,
+                render_depth,
+                writer,
                 geometry,
                 texture: None,
                 frame_size: (0, 0),
                 text: String::new(),
                 drag_start: None,
+                stop_sent: false,
+        text_focused: false,
+                sized: false,
+                latency_ms: 0,
+                fps: 0,
+                frames_this_second: 0,
+                fps_window_start: Instant::now(),
             }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))
 }
 
+/// One length-prefixed frame on the daemon socket, written atomically
+/// under the mutex — control payloads are always JSON uphill.
+fn write_frame(writer: &Arc<Mutex<UnixStream>>, payload: &[u8]) {
+    if let Ok(mut w) = writer.lock() {
+        let len = (payload.len() as u32).to_le_bytes();
+        let _ = w.write_all(&len);
+        let _ = w.write_all(payload);
+    }
+}
+
 struct ScreenApp {
     frame_rx: mpsc::Receiver<FrameImage>,
-    cmd_tx: mpsc::Sender<serde_json::Value>,
+    pool_tx: mpsc::Sender<Vec<u8>>,
+    render_depth: Arc<std::sync::atomic::AtomicUsize>,
+    writer: Arc<Mutex<UnixStream>>,
     geometry: Arc<Mutex<Geometry>>,
     texture: Option<egui::TextureHandle>,
     frame_size: (usize, usize),
     text: String,
     drag_start: Option<(egui::Pos2, Instant)>,
+    stop_sent: bool,
+    /// Text field focus from the previous frame — Escape must not close
+    /// the window out from under someone typing.
+    text_focused: bool,
+    /// Window resized to the phone's aspect already — don't fight
+    /// manual resizes afterwards.
+    sized: bool,
+    /// End-to-end latency of the latest frame (phone-encode → here),
+    /// rendered fps, decode cost — the pipeline X-ray, live.
+    latency_ms: i64,
+    fps: u32,
+    frames_this_second: u32,
+    fps_window_start: Instant,
 }
 
 impl ScreenApp {
     fn drain_frames(&mut self, ctx: &egui::Context) {
         let mut latest = None;
         while let Ok(frame) = self.frame_rx.try_recv() {
-            latest = Some(frame);
+            self.render_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            // Evicted frames return their buffer to the decoder's pool;
+            // the latest one's buffer follows after the texture upload.
+            if let Some(prev) = latest.replace(frame) {
+                let _ = self.pool_tx.send(prev.rgba);
+            }
         }
         if let Some(frame) = latest {
+            if frame.ts > 0 {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.latency_ms = now_ms as i64 - frame.ts as i64;
+            }
+            self.frames_this_second += 1;
+            if self.fps_window_start.elapsed().as_secs() >= 1 {
+                self.fps = self.frames_this_second;
+                self.frames_this_second = 0;
+                self.fps_window_start = Instant::now();
+            }
             self.frame_size = (frame.width, frame.height);
             let img = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width, frame.height],
                 &frame.rgba,
             );
-            let tex = ctx.load_texture("phone-screen", img, egui::TextureOptions::LINEAR);
-            self.texture = Some(tex);
+            // Reuse the texture handle: creating a fresh GPU texture per
+            // frame costs driver allocation churn far beyond the upload
+            // itself — measured as the difference between 19fps and
+            // vsync-locked rendering.
+            match &mut self.texture {
+                Some(tex) if tex.size() == [frame.width, frame.height] => {
+                    tex.set(img, egui::TextureOptions::LINEAR);
+                }
+                _ => {
+                    self.texture = Some(ctx.load_texture(
+                        "phone-screen",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            let _ = self.pool_tx.send(frame.rgba);
         }
     }
 
@@ -206,37 +572,127 @@ impl ScreenApp {
     }
 
     fn send(&self, cmd: serde_json::Value) {
-        let _ = self.cmd_tx.send(cmd);
+        let payload = serde_json::to_string(&cmd).unwrap_or_default().into_bytes();
+        write_frame(&self.writer, &payload);
+    }
+
+    /// Closing the window IS "stop watching" — an unwatched capture is
+    /// pure battery and privacy cost. Written synchronously: after this
+    /// frame the process may not exist anymore.
+    fn send_stop(&mut self) {
+        if self.stop_sent {
+            return;
+        }
+        self.stop_sent = true;
+        self.send(json!({"type": "stop"}));
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.flush();
+        }
     }
 }
 
 impl eframe::App for ScreenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Ctrl+Q — same as closing the window: the mirror stops.
+        let close_key = ctx.input(|i| {
+            (i.key_pressed(egui::Key::Q) && i.modifiers.ctrl)
+                || (i.key_pressed(egui::Key::Escape) && !self.text_focused)
+        });
+        if close_key {
+            self.send_stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // The compositor's own close (win+q, the X button) lands here:
+        // the frame still runs, so the stop line goes out in time.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.send_stop();
+        }
+        // Size the window like the phone once geometry is known —
+        // tall and narrow, not a random landscape rectangle.
+        if !self.sized {
+            let g = *self.geometry.lock().unwrap();
+            if g.display_w > 0 && g.display_h > 0 {
+                let aspect = g.display_w as f32 / g.display_h as f32;
+                let (_px_x, px_y) = monitor_px_per_mm();
+                let video_h = PHONE_H_MM * px_y;
+                let _ = aspect; // physical size rules, not a fixed height
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    video_h * aspect + 36.0 + 8.0,
+                    video_h + 64.0 + 29.0 + 76.0,
+                )));
+                self.sized = true;
+            }
+        }
         self.drain_frames(ctx);
 
-        egui::TopBottomPanel::bottom("screen-controls").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("text");
-                let edit = egui::TextEdit::singleline(&mut self.text)
-                    .hint_text("type here — enter writes it into the focused field")
-                    .desired_width(f32::INFINITY);
-                let resp = ui.add(edit);
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (enter || ui.button("send").clicked()) && !self.text.trim().is_empty() {
-                    self.send(json!({"type": "text", "text": self.text}));
-                    self.text.clear();
-                }
+        egui::TopBottomPanel::bottom("screen-controls")
+            .frame(
+                egui::Frame::none()
+                    .fill(gb::BG0)
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("text")
+                            .font(unbounded(11.0))
+                            .color(gb::FG4),
+                    );
+                    let edit = egui::TextEdit::singleline(&mut self.text)
+                        .hint_text(
+                            egui::RichText::new("write into the focused field")
+                                .color(gb::GRAY)
+                                .size(13.0),
+                        )
+                        .font(egui::FontId::proportional(13.0))
+                        .desired_width(f32::INFINITY);
+                    let resp = ui.add(edit);
+                    self.text_focused = resp.has_focus();
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let send_btn = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new("send")
+                                .font(unbounded(11.0))
+                                .color(gb::FG1),
+                        )
+                        .fill(gb::BG1),
+                    );
+                    if (enter || send_btn.clicked()) && !self.text.trim().is_empty() {
+                        self.send(json!({"type": "text", "text": self.text}));
+                        self.text.clear();
+                    }
+                });
+                ui.add_space(9.0);
+                ui.label(
+                    egui::RichText::new("click = tap · drag = swipe · ctrl+q stops the mirror")
+                        .size(11.0)
+                        .color(gb::GRAY),
+                );
             });
-            ui.small("click = tap · drag = swipe · text is best-effort accessibility input");
-        });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let avail = ui.available_size();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(gb::BG0H))
+            .show(ctx, |ui| {
+            // The wordmark gets its own strip above the device — centred
+            // in the strip both ways, a caption outside the bezel.
+            ui.allocate_ui(egui::vec2(ui.available_width(), 64.0), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        egui::RichText::new("murmur screen")
+                            .font(unbounded(19.0))
+                            .color(gb::FG4),
+                    );
+                });
+            });
+            // Uniform bezel margins: the phone sits inside the window
+            // like a device on a mat — same air on all four sides.
+            const MARGIN: f32 = 18.0;
+            let avail = ui.available_size() - egui::vec2(MARGIN * 2.0, MARGIN * 1.6);
             let (fw, fh) = self.frame_size;
             let tex_ratio = if fw > 0 && fh > 0 {
                 fw as f32 / fh as f32
             } else {
-                9.0 / 20.0
+                PHONE_ASPECT
             };
             let avail_ratio = avail.x / avail.y.max(1.0);
             let size = if avail_ratio > tex_ratio {
@@ -245,11 +701,18 @@ impl eframe::App for ScreenApp {
                 egui::vec2(avail.x, avail.x / tex_ratio)
             };
             let origin = ui.cursor().min + egui::vec2(
-                ((avail.x - size.x) / 2.0).max(0.0),
+                MARGIN + ((avail.x - size.x) / 2.0).max(0.0),
                 ((avail.y - size.y) / 2.0).max(0.0),
             );
             let rect = egui::Rect::from_min_size(origin, size);
-            let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            // The interactive surface only exists while streaming —
+            // without it the start button underneath never sees a click.
+            let streaming = self.texture.is_some();
+            let response = if streaming {
+                Some(ui.allocate_rect(rect, egui::Sense::click_and_drag()))
+            } else {
+                None
+            };
 
             if let Some(tex) = &self.texture {
                 ui.painter().image(
@@ -258,55 +721,82 @@ impl eframe::App for ScreenApp {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
+                // The pipeline X-ray, live in the corner: latency is
+                // phone-encode → this frame painted; skewed at most by
+                // NTP drift between the devices (single-digit ms on LAN).
+                let text = format!("{}ms · {}fps", self.latency_ms, self.fps);
+                ui.painter().text(
+                    rect.right_bottom() - egui::vec2(8.0, 20.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    text,
+                    egui::FontId::proportional(12.0),
+                    if self.latency_ms > 500 { gb::YELLOW } else { gb::FG4 },
+                );
             } else {
                 // No stream yet — the confirmation step lives right here:
                 // one click asks the phone, the OS consent dialog answers
                 // there, frames arrive in this same window.
+                // A bezel-thin outline makes the window read as a device,
+                // not a black rectangle — same trick the phone's own frame does.
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    egui::Rounding::same(20),
+                    egui::Stroke::new(1.5, gb::BG2),
+                    egui::StrokeKind::Inside,
+                );
                 ui.allocate_ui_at_rect(rect, |ui| {
-                    ui.centered_and_justified(|ui| {
+                    ui.with_layout(
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                        ui.add_space((rect.height() - 190.0).max(0.0) / 2.0);
                         ui.label(
-                            egui::RichText::new("no mirror is streaming")
-                                .size(17.0)
-                                .color(egui::Color32::GRAY),
+                            egui::RichText::new("no mirror\nis streaming")
+                                .font(unbounded(20.0))
+                                .color(gb::FG1),
                         );
-                        ui.add_space(12.0);
-                        if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new("start mirroring").size(16.0),
-                            ))
-                            .clicked()
-                        {
+                        ui.add_space(22.0);
+                        ui.spacing_mut().button_padding = egui::vec2(22.0, 12.0);
+                        let start = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("start mirroring")
+                                    .font(unbounded(13.0))
+                                    .color(gb::BG0H),
+                            )
+                            .fill(gb::YELLOW)
+                            .rounding(egui::Rounding::same(10)),
+                        );
+                        if start.clicked() {
                             self.send(json!({"type": "request"}));
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(14.0);
                         ui.label(
                             egui::RichText::new(
                                 "the phone asks its per-session capture consent —\nconfirm it there, video appears here",
                             )
                             .size(12.0)
-                            .color(egui::Color32::DARK_GRAY),
+                            .color(gb::GRAY),
                         );
-                    });
+                        },
+                    );
                 });
             }
 
-            // Input only makes sense with a stream — without geometry
-            // and a phone there is nothing to control, and the start
-            // button must not leak a phantom tap into the fresh stream.
-            let streaming = self.texture.is_some();
-
-            if streaming && response.clicked() {
+            let response = match response {
+                Some(r) => r,
+                None => return,
+            };
+            if response.clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let (x, y) = self.to_phone_norm(pos, rect);
                     self.send(json!({"type": "tap", "x": x, "y": y}));
                 }
             }
-            if streaming && response.drag_started() {
+            if response.drag_started() {
                 if let Some(pos) = response.interact_pointer_pos() {
                     self.drag_start = Some((pos, Instant::now()));
                 }
             }
-            if streaming && response.drag_stopped() {
+            if response.drag_stopped() {
                 if let (Some((start, t0)), Some(end)) = (self.drag_start, response.interact_pointer_pos()) {
                     let (x1, y1) = self.to_phone_norm(start, rect);
                     let (x2, y2) = self.to_phone_norm(end, rect);

@@ -2173,6 +2173,7 @@ dependencies = [
  "anyhow",
  "base64",
  "eframe",
+ "murmur-proto",
  "openh264",
  "serde",
  "serde_json",
