@@ -44,3 +44,5 @@ cursor position, submaps.
 Multi-monitor: the popup opens under the island you actually clicked —
 the click's cursor position selects the output, and the window is
 clamped inside it.
+
+**Next:** the phone app's internals — [android.md](android.md).

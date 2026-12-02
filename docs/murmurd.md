@@ -98,3 +98,6 @@ instead of leaving you guessing at a silent offline.
 `install-client.sh` accepts flags for unattended setups (server URL,
 bootstrap code, family kind) — they're documented in the script header.
 Interactive by default; fully scriptable when needed.
+
+**Next:** runtime control — [murmurctl.md](murmurctl.md). Pairing the
+phone — [pairing.md](pairing.md).

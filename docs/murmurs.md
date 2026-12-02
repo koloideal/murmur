@@ -12,9 +12,17 @@ $ curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-ser
 ==> bootstrap code: T45K-TP6D
 ```
 
-Listens on `127.0.0.1:8770` — put a TLS reverse proxy (caddy/nginx) in
-front, laptops connect with the `wss://` URL. Runs as a systemd system
-service; updating is re-running the installer.
+Listens on `127.0.0.1:8770` — put a TLS reverse proxy in front, laptops
+connect with the `wss://` URL. With caddy it's one block:
+
+```
+murmur.example.org {
+    reverse_proxy 127.0.0.1:8770
+}
+```
+
+The installer can drive nginx+certbot interactively instead. Runs as a
+systemd system service; updating is re-running the installer.
 
 ## Bootstrap code
 
@@ -45,3 +53,6 @@ from any member laptop: `murmurctl rotate`.
 | device ids | plaintext of any kind |
 | frame sizes, timing | the family key |
 | connection metadata | clipboard, notifications, media metadata |
+
+**Next:** the laptop side — [murmurd.md](murmurd.md). Why the relay can
+be this dumb: [architecture.md](architecture.md#threat-model).

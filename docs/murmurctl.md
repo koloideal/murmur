@@ -53,3 +53,5 @@ murmurs revoke --id <device>
 ```
 
 See [murmurs.md](murmurs.md).
+
+**Next:** the waybar island — [murmurt.md](murmurt.md).
