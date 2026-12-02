@@ -58,7 +58,7 @@ if [ -t 1 ]; then
     C_AC=$(printf '\033[38;5;141m') C_CY=$(printf '\033[36m')
     C_GR=$(printf '\033[32m') C_YL=$(printf '\033[33m') C_RD=$(printf '\033[31m')
 else
-    B= D2= R0= C_AC= C_CY= C_GR= C_YL= C_RD=
+    B='' D2='' R0='' C_AC='' C_CY='' C_GR='' C_YL='' C_RD=''
 fi
 
 step() { printf '\n%s  ›%s %s\n' "$C_AC$B" "$R0" "$*"; }
@@ -182,6 +182,7 @@ fw_open() {
         if ufw status 2>/dev/null | grep -q "^$port/tcp"; then
             ok "ufw: $port/tcp already open"
         else
+            # shellcheck disable=SC2015 # ok() never fails, so || only catches the rule
             ufw allow "$port/tcp" >/dev/null && ok "ufw: $port/tcp allowed" || \
                 warn "ufw allow $port/tcp failed"
         fi
@@ -189,6 +190,7 @@ fw_open() {
         if firewall-cmd --query-port="$port/tcp" >/dev/null 2>&1; then
             ok "firewalld: $port/tcp already open"
         else
+            # shellcheck disable=SC2015 # ok() never fails, so || only catches the rule
             firewall-cmd --permanent --add-port="$port/tcp" >/dev/null && \
                 firewall-cmd --reload >/dev/null && ok "firewalld: $port/tcp allowed" || \
                 warn "firewalld rule for $port/tcp failed"
@@ -326,7 +328,7 @@ EOF
                     EMAIL=$(ask v_email "" "email for Let's Encrypt (empty = --register-unsafely-without-email)")
                 fi
                 [ -n "$EMAIL" ] && ef="--email $EMAIL" || ef="--register-unsafely-without-email"
-                # shellcheck disable=SC2086
+                # shellcheck disable=SC2086 # ef expands into either one or two certbot flags
                 if certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos $ef --redirect; then
                     ok "https://$DOMAIN — certificate installed"
                 else
@@ -467,6 +469,6 @@ else
     lines="$lines||family exists — invite new devices via ${B}murmurctl invite${R0}"
 fi
 OLDIFS=$IFS; IFS='|'; set -f
-# shellcheck disable=SC2086
+# shellcheck disable=SC2086 # split lines at | into box arguments; globbing disabled
 set -- $lines; set +f; IFS=$OLDIFS
 box "$@"
