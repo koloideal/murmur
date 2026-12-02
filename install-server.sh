@@ -328,7 +328,7 @@ EOF
                     EMAIL=$(ask v_email "" "email for Let's Encrypt (empty = --register-unsafely-without-email)")
                 fi
                 [ -n "$EMAIL" ] && ef="--email $EMAIL" || ef="--register-unsafely-without-email"
-                # shellcheck disable=SC2086
+                # shellcheck disable=SC2086 # ef expands into either one or two certbot flags
                 if certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos $ef --redirect; then
                     ok "https://$DOMAIN — certificate installed"
                 else
@@ -469,6 +469,6 @@ else
     lines="$lines||family exists — invite new devices via ${B}murmurctl invite${R0}"
 fi
 OLDIFS=$IFS; IFS='|'; set -f
-# shellcheck disable=SC2086
+# shellcheck disable=SC2086 # split lines at | into box arguments; globbing disabled
 set -- $lines; set +f; IFS=$OLDIFS
 box "$@"
