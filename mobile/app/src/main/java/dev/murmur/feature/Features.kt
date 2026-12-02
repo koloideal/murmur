@@ -85,7 +85,7 @@ class KeyringFeature(
         send(Msg.Identity(identity.publicB64, "phone", secrets.deviceName, PHONE_CAPS), to)
 
     companion object {
-        val PHONE_CAPS = listOf("clipboard", "media", "notify")
+        val PHONE_CAPS = listOf("clipboard", "media", "notify", "screen")
     }
 }
 
@@ -148,5 +148,16 @@ class PresenceFeature(private val table: PresenceTable) : Feature {
     override fun onMessage(from: String, msg: Msg) {
         val p = msg as Msg.Presence
         table.record(from, p.state, p.ts)
+    }
+}
+
+/** Remote-control ops from laptops — forwarded to the accessibility
+ *  service the user enabled in system settings. */
+class ScreenFeature : Feature {
+    override val consumes = setOf("screen_command")
+    override fun onMessage(from: String, msg: Msg) {
+        if (msg is Msg.ScreenCommand) {
+            dev.murmur.screen.ScreenControlService.instance?.execute(msg)
+        }
     }
 }

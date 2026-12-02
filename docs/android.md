@@ -54,6 +54,11 @@ Camera is asked later, only when you scan a pairing QR.
 - **Clipboard bridge** — selection events both ways; received image
   clips are shared to pasting apps through a cache-backed `content://`
   provider, never world-readable.
+- **Screen mirror** — a `mediaProjection` foreground service capturing
+  the display into a hardware H.264 encoder, and a user-enabled
+  accessibility service executing taps/swipes/text from laptops.
+  Per-session capture consent, per OS rules. The full pipeline:
+  [screen.md](screen.md).
 - **Quick settings tile** — a toggleable tile for the service.
 - **Share targets** — `Send to laptop` in the share sheet and in the
   text-selection menu pushes text/links to the active laptop's clipboard.

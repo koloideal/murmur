@@ -7,9 +7,10 @@
 **Device continuity for Android and Linux — encrypted, self-hosted, and blazingly fast, written in Rust 🦀.**
 
 murmur links your phone and laptops into one encrypted family: a shared clipboard,
-two-way notifications you can reply to, and Android as an MPRIS2 player on the
-Linux system bus. Traffic goes through your own zero-knowledge relay or directly
-over LAN — with no server at all.
+two-way notifications you can reply to, Android as an MPRIS2 player on the
+Linux system bus, and live screen mirroring with remote control — clicks on the
+laptop become taps on the phone. Traffic goes through your own zero-knowledge
+relay or directly over LAN — with no server at all.
 
 XChaCha20-Poly1305, pairing through ephemeral X25519 with SAS verification,
 freedesktop notifications, MPRIS2, systemd user units, and protocol-level
@@ -93,6 +94,7 @@ devices.
 | Control the daemon, devices, and pairing | [murmurctl — CLI](docs/murmurctl.md) |
 | Install the waybar island | [murmurt — island](docs/murmurt.md) |
 | Understand the phone app, its grants and the adb install | [The Android app](docs/android.md) |
+| Mirror the phone screen and control it from the laptop | [Screen mirroring](docs/screen.md) |
 | Read the Russian README | [README.ru.md](README.ru.md) |
 
 ## Where it runs

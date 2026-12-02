@@ -14,7 +14,9 @@ Reading order — from "get it running" to "how it actually works":
    compositor support.
 6. [android.md](android.md) — the phone app: permissions, why adb install
    is required, what each piece does.
-7. [architecture.md](architecture.md) — the correctness machinery:
+7. [screen.md](screen.md) — screen mirroring and remote control: setup,
+   limits, the wire protocol and the local viewer socket.
+8. [architecture.md](architecture.md) — the correctness machinery:
    topologies, threat model, adverse-network behavior.
-8. [../DESIGN.md](../DESIGN.md) (RU) — the full protocol specification:
+9. [../DESIGN.md](../DESIGN.md) (RU) — the full protocol specification:
    pairing transcript, envelope format, presence election, v1 simplifications.

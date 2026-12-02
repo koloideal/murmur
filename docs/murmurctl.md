@@ -13,6 +13,7 @@ murmurctl pair         pending pairing requests (accept/SAS-confirm)
 murmurctl rotate       rotate the family key
 murmurctl revoke       revoke a device (serverless: key rotation kicks it)
 murmurctl dial         dial a LAN peer by ip[:port]
+murmurctl screen       open the phone screen mirror window
 murmurctl uninstall    remove every murmur artifact (--yes)
 ```
 
@@ -45,6 +46,10 @@ done
 `dial` is the manual escape hatch when broadcast discovery can't cross
 your network segmentation — the daemon keeps redialing in the background
 and the hint is remembered across DHCP changes.
+
+`screen` execs the `murmur-screen` viewer binary — mirroring itself
+starts on the phone (dashboard → screen card), the window is just the
+receiving end. The whole pipeline: [screen.md](screen.md).
 
 ## Kicking devices from the relay host
 

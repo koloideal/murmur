@@ -91,5 +91,46 @@
       "0909090909090909"
     ],
     "t": "key_rotate"
+  },
+  {
+    "capture_h": 1200,
+    "capture_w": 540,
+    "display_h": 2400,
+    "display_w": 1080,
+    "t": "screen_state"
+  },
+  {
+    "config": true,
+    "data_b64": "aDI2NA==",
+    "key": true,
+    "seq": 7,
+    "t": "screen_frame"
+  },
+  {
+    "config": false,
+    "data_b64": "bmV4dA==",
+    "key": false,
+    "seq": 8,
+    "t": "screen_frame"
+  },
+  {
+    "op": "tap",
+    "t": "screen_command",
+    "x": 0.5,
+    "y": 0.25
+  },
+  {
+    "duration_ms": 250,
+    "op": "swipe",
+    "t": "screen_command",
+    "x1": 0.10000000149011612,
+    "x2": 0.10000000149011612,
+    "y1": 0.8999999761581421,
+    "y2": 0.20000000298023224
+  },
+  {
+    "op": "text",
+    "t": "screen_command",
+    "text": "hello"
   }
 ]

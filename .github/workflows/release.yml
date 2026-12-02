@@ -74,7 +74,7 @@ jobs:
       - name: build murmurd + murmurctl + murmurt (glibc — Arch machines)
         run: |
           cargo build --release --manifest-path laptop/Cargo.toml
-          for b in murmurd murmurctl murmurt; do
+          for b in murmurd murmurctl murmurt murmur-screen; do
             cp "laptop/target/release/$b" "$b-${{ matrix.target }}"
           done
       - uses: softprops/action-gh-release@v2

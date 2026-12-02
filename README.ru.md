@@ -7,9 +7,10 @@
 **Device continuity для Android и Linux — encrypted, self-hosted и blazingly fast, written in Rust 🦀.**
 
 murmur связывает телефон и ноутбуки в одну зашифрованную семью: общий буфер
-обмена, двусторонние уведомления с ответами и Android в роли MPRIS2-плеера
-на системной шине Linux. Трафик идёт через ваш zero-knowledge relay или напрямую
-по LAN — вообще без сервера.
+обмена, двусторонние уведомления с ответами, Android в роли MPRIS2-плеера
+на системной шине Linux и живое зеркало экрана телефона с управлением — клик
+на ноутбуке становится тапом по телефону. Трафик идёт через ваш zero-knowledge
+relay или напрямую по LAN — вообще без сервера.
 
 XChaCha20-Poly1305, пейринг через ephemeral X25519 с проверкой SAS, freedesktop
 notifications, MPRIS2, systemd user units и failover на уровне протокола — всё
@@ -92,6 +93,7 @@ Wi-Fi или смена адреса не требуют ручного пере
 | Управлять демоном, устройствами и пейрингом | [murmurctl — CLI](docs/murmurctl.md) |
 | Поставить waybar island | [murmurt — island](docs/murmurt.md) |
 | Понять приложение на телефоне, его гранты и установку через adb | [Android-приложение](docs/android.md) |
+| Зеркалить экран телефона и управлять им с ноутбука | [Зеркало экрана](docs/screen.md) |
 | Перейти в английскую версию README | [README.md](README.md) |
 
 ## Где работает

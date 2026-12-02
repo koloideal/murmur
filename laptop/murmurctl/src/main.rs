@@ -43,6 +43,10 @@ enum Cmd {
     /// Dial a LAN peer directly by ip[:port] — for networks where
     /// broadcast discovery can't pass (guest Wi-Fi, client isolation).
     Dial { addr: String },
+    /// Open the phone screen mirror window. Mirroring itself starts on
+    /// the phone (screen card → start — the consent dialog lives there);
+    /// this launches the local viewer once frames are flowing.
+    Screen,
     /// Remove every murmur artifact from this machine: the daemon unit,
     /// island bits, pairing secrets, completions, PATH markers, binaries.
     /// Does not need a running daemon — that's when people uninstall.
@@ -754,6 +758,13 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             ask(serde_json::json!({"cmd": "send", "msg_json": msg}))?;
             Ok(())
         }
+        Cmd::Screen => {
+            // exec, not spawn: the viewer IS the rest of this process —
+            // no zombie ctl hanging around while the window is open.
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new("murmur-screen").exec();
+            Err(err).context("exec murmur-screen — is the binary on PATH?")
+        }
         Cmd::Dial { addr } => {
             let p = Paint::new();
             let probe_target = if addr.contains(':') {
@@ -976,7 +987,7 @@ fn cmd_uninstall(yes: bool) -> anyhow::Result<()> {
     let unit = unit_dir.join("murmurd.service");
     let wants = unit_dir.join("graphical-session.target.wants/murmurd.service");
 
-    let bins = ["murmurd", "murmurctl", "murmurt"]
+    let bins = ["murmurd", "murmurctl", "murmurt", "murmur-screen"]
         .map(|b| bin.join(b));
     let island = [
         "murmur-island.py",

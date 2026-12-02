@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="screen_control_description">Lets your laptops tap, swipe and type on this phone while screen mirroring is active.</string>
+    <string name="screen_control_summary">Remote control for murmur screen mirroring</string>
+</resources>

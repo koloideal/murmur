@@ -19,6 +19,7 @@ mod mpris;
 mod notify;
 mod pair;
 mod presence;
+mod screen;
 mod state;
 mod usbwatch;
 mod wlclip;
@@ -39,6 +40,7 @@ fn registry() -> Vec<Feature> {
         clipboard::feature(),
         pair::feature(),
         keyring::feature(),
+        screen::feature(),
         ctl::feature(),
     ]
 }

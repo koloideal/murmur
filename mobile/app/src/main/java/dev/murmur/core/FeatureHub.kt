@@ -47,4 +47,7 @@ fun Msg.tag(): String = when (this) {
     is Msg.LanPong -> "lan_pong"
     is Msg.Leaving -> "leaving"
     is Msg.KeyRotate -> "key_rotate"
+    is Msg.ScreenState -> "screen_state"
+    is Msg.ScreenFrame -> "screen_frame"
+    is Msg.ScreenCommand -> "screen_command"
 }

@@ -85,6 +85,14 @@ ListDevices, PairHello, PairAccept), payload без семейного ключ�
 | `MediaCommand`         | laptop → phone       | `{op: play|pause|next|prev|seek(pos_ms)}` |
 | `Clipboard`            | любой → см. правила  | `{origin, hash, mime, data_b64, explicit, ts}` |
 | `KeyRotate`            | любой authed → `*`   | новый `K` (при отзыве устройства) |
+| `ScreenState`          | phone → `*`          | `{display_w/h, capture_w/h}` — геометрия зеркала |
+| `ScreenFrame`          | phone → `*`          | один H.264 access unit, base64; `key` на IDR/config |
+| `ScreenCommand`        | laptop → phone       | `{op: tap|swipe|text}`, координаты 0..1 физ. экрана |
+
+Полный актуальный список вариантов — в `shared/proto/src/msg.rs`; golden
+vectors в `shared/proto/tests/vectors.json` заморожены и проверяются
+обеими сторонами (Rust + Kotlin), так что таблица выше — обзор, а не
+источник истины.
 
 `seq` монотонен на отправителя; получатель отбрасывает `(from, seq)` старше
 уже виденного — защита от дубликатов при реконнекте.

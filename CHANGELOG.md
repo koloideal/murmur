@@ -5,6 +5,22 @@ commits that shipped in each release.
 
 ## [Unreleased]
 
+### Added
+- Screen mirroring with remote control: the phone captures its display
+  through MediaProjection into a hardware H.264 encoder (≤1280px long
+  edge, 30fps) and streams access units as sealed family envelopes;
+  laptops render them in `murmur-screen`, a pure-Rust egui+openh264
+  viewer. Clicks are taps, drags are swipes, typed text lands in the
+  focused field — input executes through a user-enabled accessibility
+  service. Capture stays consent-per-session as Android requires.
+- `murmurd` screen feature: owns the wire and fans frames out to one
+  local viewer over `$XDG_RUNTIME_DIR/murmur-screen.sock` (newline-JSON,
+  documented in docs/screen.md) — custom viewers need no crypto or
+  transport. Late joiners get the encoder config plus the current GOP
+  replayed, so the window opens mid-stream without a restart.
+- `murmurctl screen` opens the viewer; install-client.sh and release
+  artifacts ship the `murmur-screen` binary alongside the others.
+
 ## [1.0.0-alpha] — 2026-12-02
 
 ### Added

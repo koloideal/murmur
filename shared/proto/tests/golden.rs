@@ -48,6 +48,12 @@ fn samples() -> Vec<Message> {
             epoch: 3, revoked: vec![id(9)],
             keys: vec![SealedKey { device_id: id(2), sealed_b64: "c2VhbGVk".into() }],
         },
+        Message::ScreenState { display_w: 1080, display_h: 2400, capture_w: 540, capture_h: 1200 },
+        Message::ScreenFrame { seq: 7, key: true, config: true, data_b64: "aDI2NA==".into() },
+        Message::ScreenFrame { seq: 8, key: false, config: false, data_b64: "bmV4dA==".into() },
+        Message::ScreenCommand { op: ScreenOp::Tap { x: 0.5, y: 0.25 } },
+        Message::ScreenCommand { op: ScreenOp::Swipe { x1: 0.1, y1: 0.9, x2: 0.1, y2: 0.2, duration_ms: 250 } },
+        Message::ScreenCommand { op: ScreenOp::Text { text: "hello".into() } },
     ]
 }
 

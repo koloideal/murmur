@@ -161,6 +161,62 @@ pub enum Message {
         revoked: Vec<DeviceId>,
         keys: Vec<SealedKey>,
     },
+
+    /// Phone → laptops: the physical and captured screen geometry.
+    /// The capture is scaled to ≤1280 on the long edge, and Android
+    /// letterboxes inside it when the device rotates — the viewer uses
+    /// these numbers to map pointer input back onto the real screen.
+    ScreenState {
+        display_w: u32,
+        display_h: u32,
+        capture_w: u32,
+        capture_h: u32,
+    },
+
+    /// Phone → laptops: one encoded H.264 access unit (config or frame).
+    /// `key` marks IDR/config frames — the laptop's screen feature uses
+    /// them to cut its replay buffer for late-joining viewers.
+    ScreenFrame {
+        seq: u64,
+        key: bool,
+        /// Encoder config (SPS/PPS) rather than a picture. The daemon
+        /// must keep these across GOP cuts — a late viewer cannot
+        /// initialize its decoder without them. Defaulted so streams
+        /// from older phones still parse.
+        #[serde(default)]
+        config: bool,
+        data_b64: String,
+    },
+
+    /// Laptop → phone: a remote-control op. Gestures use normalized
+    /// 0..1 coordinates relative to the *physical* display.
+    ScreenCommand {
+        #[serde(flatten)]
+        op: ScreenOp,
+    },
+}
+
+/// One remote-control operation for the phone's screen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ScreenOp {
+    Tap {
+        x: f32,
+        y: f32,
+    },
+    Swipe {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        duration_ms: u32,
+    },
+    /// Best-effort: writes the whole string into the focused editable
+    /// node. Not a key-by-key keyboard — see the Android accessibility
+    /// limits in docs/android.md.
+    Text {
+        text: String,
+    },
 }
 
 impl Message {
@@ -185,6 +241,9 @@ impl Message {
             Message::LanPing { .. } => "lan_ping",
             Message::LanPong { .. } => "lan_pong",
             Message::KeyRotate { .. } => "key_rotate",
+            Message::ScreenState { .. } => "screen_state",
+            Message::ScreenFrame { .. } => "screen_frame",
+            Message::ScreenCommand { .. } => "screen_command",
         }
     }
 }

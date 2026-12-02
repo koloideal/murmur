@@ -66,6 +66,7 @@ and LAN-only families don't work at all.
 |---|---|
 | `~/.config/murmur/` | config, family key, device registry |
 | `$XDG_RUNTIME_DIR/murmur.sock` | newline-JSON control socket (murmurctl) |
+| `$XDG_RUNTIME_DIR/murmur-screen.sock` | screen mirror fan-out to the local viewer — [screen.md](screen.md) |
 | `~/.cache/murmur/` | album art cache, content-hashed |
 | `~/.config/systemd/user/murmurd.service` | the unit |
 
@@ -83,7 +84,7 @@ per-app settings, or use the relay path.
 
 ## Building from source & updating
 
-`cargo build --release` in `laptop/` (workspace builds all three binaries),
+`cargo build --release` in `laptop/` (workspace builds all four binaries),
 `./gradlew assembleDebug` in `mobile/` for the apk — though nothing in the
 system requires self-builds: the installers pull release binaries.
 

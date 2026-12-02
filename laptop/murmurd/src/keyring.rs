@@ -89,7 +89,7 @@ impl Keyring {
 
 /// Capabilities this daemon announces — mirrors the wired features
 /// (media control rides mpris, clipboard sync, phone-notification sink).
-pub const LAPTOP_CAPS: &[&str] = &["clipboard", "media", "notify"];
+pub const LAPTOP_CAPS: &[&str] = &["clipboard", "media", "notify", "screen"];
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Member {

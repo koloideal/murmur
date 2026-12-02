@@ -211,6 +211,43 @@ sealed class Msg {
         val revoked: List<String> = emptyList(),
         val keys: List<SealedKey>,
     ) : Msg()
+
+    /** Physical + captured screen geometry — the viewer maps pointer
+     *  input back onto the real display with these numbers. */
+    @Serializable
+    @SerialName("screen_state")
+    data class ScreenState(
+        val display_w: Int,
+        val display_h: Int,
+        val capture_w: Int,
+        val capture_h: Int,
+    ) : Msg()
+
+    /** One encoded H.264 access unit (config or frame). */
+    @Serializable
+    @SerialName("screen_frame")
+    data class ScreenFrame(
+        val seq: Long,
+        val key: Boolean,
+        val config: Boolean = false,
+        val data_b64: String,
+    ) : Msg()
+
+    /** Rust `ScreenCommand { #[serde(flatten)] op: ScreenOp }` — flat
+     *  fields, exactly like MediaCommand. */
+    @Serializable
+    @SerialName("screen_command")
+    data class ScreenCommand(
+        val op: String,
+        val x: Float? = null,
+        val y: Float? = null,
+        val x1: Float? = null,
+        val y1: Float? = null,
+        val x2: Float? = null,
+        val y2: Float? = null,
+        val duration_ms: Int? = null,
+        val text: String? = null,
+    ) : Msg()
 }
 
 @Serializable

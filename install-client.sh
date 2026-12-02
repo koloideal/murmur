@@ -233,21 +233,21 @@ esac
 
 mkdir -p "$BIN"
 if [ -n "$SRC" ]; then
-    for tool in murmurd murmurctl; do
+    for tool in murmurd murmurctl murmur-screen; do
         step "$tool binary — local build"
         [ -x "$SRC/$tool" ] || die "$SRC/$tool not found — build first: cargo build --release --manifest-path laptop/Cargo.toml"
         install -m 755 "$SRC/$tool" "$BIN/$tool" || die "cannot write $BIN/$tool"
         ok "$BIN/$tool"
     done
 else
-    for tool in murmurd murmurctl; do
+    for tool in murmurd murmurctl murmur-screen; do
         step "$tool binary"
         _url="https://github.com/$REPO/releases/latest/download/$tool-$TARGET"
         dl_cached "$_url" "$BIN/$tool" || \
             die "download failed: $_url — check the network, or install a local build with MURMUR_BIN_SRC=DIR"
     done
 fi
-for tool in murmurd murmurctl; do runs_here "$tool" || die "$tool can't run on this system"; done
+for tool in murmurd murmurctl murmur-screen; do runs_here "$tool" || die "$tool can't run on this system"; done
 
 # ---- shell completions — every binary prints its own via `completions`
 _zfunc="$HOME/.zfunc"

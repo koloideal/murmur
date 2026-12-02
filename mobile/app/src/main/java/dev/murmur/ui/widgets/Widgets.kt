@@ -12,4 +12,5 @@ val homeWidgets: List<@Composable () -> Unit> = listOf(
     { DevicesCard() },
     { NotificationsCard() },
     { ClipboardCard() },
+    { ScreenCard() },
 )
