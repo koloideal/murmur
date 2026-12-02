@@ -17,7 +17,8 @@ laptop:  AccessibilityService ← input ────┘                    │
 
 The split is deliberate: the daemon owns transport and encryption and
 never touches a GUI; the viewer is a plain local process talking
-newline-JSON over `$XDG_RUNTIME_DIR/murmur-screen.sock`. You can write
+length-prefixed binary frames over `$XDG_RUNTIME_DIR/murmur-screen.sock`.
+You can write
 your own viewer in an afternoon — the local protocol is documented
 below.
 
@@ -105,37 +106,38 @@ cost is base64 overhead; at this bitrate it is a fair trade.
 
 ## The local viewer socket
 
-`murmurd`'s screen feature listens on
-`$XDG_RUNTIME_DIR/murmur-screen.sock` (mode 0600), newline-delimited
-JSON. One viewer at a time — a new connection replaces the old one
-(competing mouse pointers are a worse failure mode than a manual
-reconnect).
+`$XDG_RUNTIME_DIR/murmur-screen.sock` (mode 0600), length-prefixed frames
+in both directions:
 
-Daemon → viewer:
-
-```json
-{"type":"state","display_w":1080,"display_h":2400,"capture_w":540,"capture_h":1200}
-{"type":"frame","seq":1024,"key":false,"data":"<base64 h264 access unit>"}
+```
+[len u32 LE][payload]
 ```
 
-On connect the daemon replays the latest state plus the current GOP,
-so decoding can start immediately.
+A payload is either a **canonical binary media frame** (magic `MF`, see
+`shared/proto/src/media.rs` — seq/ts/key flags plus the raw H.264 access
+unit, no base64 anywhere) or a **JSON control text** (starts with `{`).
+Demux is by the first bytes — media never parses as JSON and JSON never
+carries the media magic. Media only flows downhill (daemon → viewer);
+control only uphill.
 
-Viewer → daemon:
+Daemon → viewer payloads:
+- `{"type":"state","display_w":…,"display_h":…,"capture_w":…,"capture_h":…}`
+  — physical and capture geometry; pointer mapping needs both because
+  Android letterboxes on rotation.
+- binary media frames — config (SPS/PPS) marked in the flags; a late
+  joiner first receives the latest config plus the current GOP replayed,
+  then live traffic.
 
-```json
-{"type":"tap","x":0.5,"y":0.25}
-{"type":"swipe","x1":0.1,"y1":0.9,"x2":0.1,"y2":0.2,"duration_ms":250}
-{"type":"text","text":"hello"}
-{"type":"request"}
-```
+Viewer → daemon payloads (all JSON):
+- `{"type":"tap","x":0.5,"y":0.25}` / `{"type":"swipe","x1":…,…}` /
+  `{"type":"text","text":"…"}` — normalized 0..1 physical-screen
+  coordinates; whole strings land in the focused field.
+- `{"type":"request"}` / `{"type":"stop"}` — start/stop the mirror.
+- `{"type":"keyframe"}` — FIR: the chain is broken, need an IDR now.
+  Rate-limited in the daemon (500ms).
 
-`request` asks every phone in the family to surface its capture consent
-— it works before any stream exists, which is exactly when you need it.
-
-Input is dropped with a warning until the first `ScreenFrame` has
-arrived — before that the daemon doesn't know which phone to control.
-
-`murmur-screen` (the stock viewer) is an egui window using openh264 —
-pure Rust, no ffmpeg dependency. If the window shows "waiting for the
-phone mirror…", start mirroring on the phone first.
+Queue discipline worth knowing before writing a custom viewer: encoded
+frames are never dropped anywhere in the system — a missing P-frame
+corrupts the reference chain. A viewer too slow to drain the socket is
+disconnected (64-frame queue ≈ 2s), on the theory that a stuck client
+is a bug to surface, not a degradation to smear across the video.

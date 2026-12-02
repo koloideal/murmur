@@ -6,6 +6,41 @@ commits that shipped in each release.
 ## [Unreleased]
 
 ### Added
+- Live-video pipeline rework, end to end: capture is now throttled at
+  the source — an ImageReader sits between the virtual display and the
+  encoder and samples the newest frame at 30fps, the only place frame
+  drops are legal (a 120Hz panel previously force-fed the encoder, and
+  every downstream layer drowned in 4× the work). Media frames travel
+  as canonical binary (`MF` layout in shared/proto) instead of
+  JSON+base64 — the per-frame serialization tax is gone on both ends.
+  FIR end-to-end: a seq gap anywhere fires `ScreenKeyframeRequest` and
+  the encoder emits an IDR within one frame interval instead of the
+  viewer freezing up to a GOP.
+- UDP media plane: laptops advertise a UDP endpoint, and phones mirror
+  onto it whenever a direct route exists. Fragments are MTU-safe,
+  AEAD-sealed with the family key per datagram, reassembled on receipt;
+  loss is per-fragment and healed by FIR — the transport semantics live
+  video actually wants. TCP remains for control traffic and for relayed
+  paths (UDP relaying through murmurs is future work).
+- The viewer's decoder input is a jitter buffer, not a gate: UDP
+  reordering is held for a short grace, only persistent gaps count as
+  loss. Encoded frames are never dropped anywhere pre-decode — the one
+  invariant the earlier pipeline violated, at the cost of reference-chain
+  corruption.
+- Viewer experience: floating phone-sized window (physical size matched
+  to the panel), Gruvbox styling with the app's Unbounded/Onest fonts,
+  Ctrl+Q/Escape stop the mirror, re-invoking the island widget toggles
+  the window without stopping the stream, GPU texture reuse, RGBA
+  buffer pooling.
+
+### Changed
+- The viewer socket protocol is length-prefixed binary + JSON control
+  (was newline-JSON throughout) — documented in docs/screen.md. The
+  daemon no longer drops frames toward a slow viewer; it disconnects
+  the viewer instead, since encoded-frame drops corrupt the H.264
+  reference chain.
+
+### Added
 - Screen mirroring with remote control: the phone captures its display
   through MediaProjection into a hardware H.264 encoder (≤1280px long
   edge, 30fps) and streams access units as sealed family envelopes;
