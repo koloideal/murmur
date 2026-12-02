@@ -1,4 +1,4 @@
-# murmur
+![murmur](docs/assets/murmur-banner.png)
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)
 ![Kotlin](https://img.shields.io/badge/kotlin-2.1-blue)
@@ -44,10 +44,24 @@ Everything installs from release binaries — no toolchains needed.
    systemctl --user start murmurd && murmurd doctor
    ```
 
-3. **Phone** — grab `murmur-android.apk` from
-   [Releases](https://github.com/koloideal/murmur/releases) (Obtainium-friendly),
-   run `murmurctl invite` on a laptop, and scan the QR code. Visual pairing
-   walkthrough: [docs/pairing.md](docs/pairing.md).
+3. **Phone** — download `murmur-android.apk` from
+   [Releases](https://github.com/koloideal/murmur/releases) onto the laptop,
+   connect the phone with USB debugging on, and install over adb (see the
+   warning below — tapping the APK is not enough). Then run `murmurctl invite`
+   on the laptop and scan the QR code. Visual pairing walkthrough:
+   [docs/pairing.md](docs/pairing.md).
+
+> [!WARNING]
+> **The phone app installs only through `adb install` — not by tapping the
+> APK.** murmur asks for heavyweight grants, and notification access is one of
+> Android's restricted permissions: since the APK is signed with our own key
+> rather than a store signature, Android treats a tapped install as an
+> untrusted sideload and hides the grant behind "restricted settings". Apps
+> installed over adb are exempt:
+>
+> ```sh
+> adb install murmur-android.apk    # update an existing install: adb install -r murmur-android.apk
+> ```
 
 Updating means re-running the same installer.
 
@@ -78,6 +92,7 @@ devices.
 | Configure the laptop, firewall, or non-interactive install | [murmurd — laptop daemon](docs/murmurd.md) |
 | Control the daemon, devices, and pairing | [murmurctl — CLI](docs/murmurctl.md) |
 | Install the waybar island | [murmurt — island](docs/murmurt.md) |
+| Understand the phone app, its grants and the adb install | [The Android app](docs/android.md) |
 | Read the Russian README | [README.ru.md](README.ru.md) |
 
 ## Where it runs

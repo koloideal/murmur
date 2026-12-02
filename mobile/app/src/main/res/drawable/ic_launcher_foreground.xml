@@ -6,7 +6,7 @@
     <!-- whisper wave: the murmur mark -->
     <path
         android:pathData="M26,54 Q34,42 42,54 T58,54 T74,54 T82,54"
-        android:strokeColor="#C9BFFF"
+        android:strokeColor="#FABD2F"
         android:strokeWidth="6"
         android:strokeLineCap="round"
         android:fillColor="#00000000" />

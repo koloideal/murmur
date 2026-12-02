@@ -1,4 +1,4 @@
-# murmur
+![murmur](docs/assets/murmur-banner.png)
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)
 ![Kotlin](https://img.shields.io/badge/kotlin-2.1-blue)
@@ -45,10 +45,24 @@ notifications, MPRIS2, systemd user units и failover на уровне прот
    systemctl --user start murmurd && murmurd doctor
    ```
 
-3. **Телефон** — возьмите `murmur-android.apk` из
-   [Releases](https://github.com/koloideal/murmur/releases) (совместимо с Obtainium),
-   выполните `murmurctl invite` на ноутбуке и отсканируйте QR. Визуальный гайд по
+3. **Телефон** — скачайте `murmur-android.apk` из
+   [Releases](https://github.com/koloideal/murmur/releases) на ноутбук,
+   подключите телефон с включённой USB-отладкой и поставьте через adb (см.
+   предупреждение ниже — тапа по APK недостаточно). Затем выполните
+   `murmurctl invite` на ноутбуке и отсканируйте QR. Визуальный гайд по
    пейрингу: [docs/pairing.md](docs/pairing.md).
+
+> [!WARNING]
+> **Приложение на телефон ставится только через `adb install` — не тапом по
+> APK.** murmur запрашивает тяжёлые гранты, а доступ к уведомлениям — одно из
+> restricted-разрешений Android: подпись у APK наша, не магазинная, поэтому
+> установленное тапом приложение считается недоверенным sideload'ом, и выдача
+> разрешения прячется за «restricted settings». Установка через adb это
+> ограничение снимает:
+>
+> ```sh
+> adb install murmur-android.apk    # обновление: adb install -r murmur-android.apk
+> ```
 
 Обновление — это повторный запуск того же инсталлера.
 
@@ -77,6 +91,7 @@ Wi-Fi или смена адреса не требуют ручного пере
 | Настроить ноутбук, файрвол или установку без интерактива | [murmurd — демон ноутбука](docs/murmurd.md) |
 | Управлять демоном, устройствами и пейрингом | [murmurctl — CLI](docs/murmurctl.md) |
 | Поставить waybar island | [murmurt — island](docs/murmurt.md) |
+| Понять приложение на телефоне, его гранты и установку через adb | [Android-приложение](docs/android.md) |
 | Перейти в английскую версию README | [README.md](README.md) |
 
 ## Где работает
