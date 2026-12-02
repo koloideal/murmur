@@ -4,93 +4,114 @@
 ![Kotlin](https://img.shields.io/badge/kotlin-2.1-blue)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Device continuity between your Android phone and Linux laptops.
+**Device continuity for Android and Linux — encrypted, self-hosted, and blazingly fast, written in Rust 🦀.**
 
-📚 [Documentation](docs/) · [Design doc (RU)](DESIGN.md) · 🌍 [README RU](README.ru.md)
+murmur links your phone and laptops into one encrypted family: a shared clipboard,
+two-way notifications you can reply to, and Android as an MPRIS2 player on the
+Linux system bus. Traffic goes through your own zero-knowledge relay or directly
+over LAN — with no server at all.
 
-### Purpose
+XChaCha20-Poly1305, pairing through ephemeral X25519 with SAS verification,
+freedesktop notifications, MPRIS2, systemd user units, and protocol-level
+failover — all put together to survive flaky networks. The project is actively
+evolving, with new features landing all the time. The Android app is not a grim
+service agent either: it is beautiful, polished, and pleasant to use every day.
 
-murmur makes your phone and your laptops one **encrypted family**. Notifications
-you can answer from the desk, one shared clipboard, the phone as a native system
-media player — end-to-end encrypted through a zero-knowledge relay you host
-yourself, or over a pure LAN family with no server at all.
-
-If you're exhausted from KDE Connect that dies the moment devices leave the
-same LAN, from Apple Continuity that demands Apple hardware end to end — you're
-not alone, and murmur is a solution. The relay you point it at cannot read a
-single byte of what passes through it; for a LAN family, you don't even need
-that. Not every project needs a device-continuity layer, but take a look at
-what murmur offers.
-
-#### Key features:
-
-* **Notifications, bidirectionally**. Phone popups appear on the laptop as native
-  freedesktop notifications with inline replies; closing one anywhere — including
-  the phone — closes it everywhere.
-* **The phone is a real media player**. `org.mpris.MediaPlayer2` on the system
-  bus: media keys, `playerctl`, waybar/swaync widgets work unmodified.
-* **One clipboard**. Real selection events, not polling; text, URIs, images.
-  Password-manager clips tagged by KeePassXC never leave the machine.
-* **Waybar island**. Sync status, clipboard direction and a floating player
-  popup that positions itself from the bar's accessibility tree.
-* **Zero-knowledge transport**. XChaCha20-Poly1305 with a family key the relay
-  never sees; pairing verified by a 6-digit SAS against MITM.
-* **Serverless option**. A pure LAN family: UDP beacons, direct TCP, nothing
-  ever leaves your subnet.
-* **Failover by design**. Direct LAN links race the relay copy of every frame;
-  multi-hop mesh re-dials across flapping Wi-Fi, DHCP churn and dead transit nodes.
-
-See the correctness machinery behind this in [docs/architecture.md](docs/architecture.md).
-
-### Quickstart
+## Quickstart
 
 Everything installs from release binaries — no toolchains needed.
 
-1. **Relay** — any Linux box you own (or skip entirely for a serverless LAN family):
+> **Serverless?** If all your devices live on the same LAN, the first step is
+> unnecessary — start with the laptop instead.
 
-```shell
-curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-server.sh | sudo sh
-# ==> bootstrap code: T45K-TP6D   — one-shot, armed while the family is empty
-```
+1. **Relay — optional.** You only need it when devices should connect outside the same LAN:
 
-Point a TLS reverse proxy at `127.0.0.1:8770`.
+   ```shell
+   curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-server.sh | sudo sh
+   ```
 
-2. **Laptop** — your user, no root:
+   Point a TLS reverse proxy at `127.0.0.1:8770`.
 
-```shell
-curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-client.sh | sh
-```
+2. **Laptop** — as your regular user, no root:
 
-The installer walks the pairing interactively. Then:
+   ```shell
+   curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-client.sh | sh
+   ```
 
-```shell
-systemctl --user start murmurd && murmurd doctor
-```
+   The installer walks through pairing interactively. Then:
+
+   ```shell
+   systemctl --user start murmurd && murmurd doctor
+   ```
 
 3. **Phone** — grab `murmur-android.apk` from
-[Releases](https://github.com/koloideal/murmur/releases) (Obtainium-friendly),
-run `murmurctl invite` on a laptop, scan the QR —
-visual walkthrough: [docs/pairing.md](docs/pairing.md).
+   [Releases](https://github.com/koloideal/murmur/releases) (Obtainium-friendly),
+   run `murmurctl invite` on a laptop, and scan the QR code. Visual pairing
+   walkthrough: [docs/pairing.md](docs/pairing.md).
 
-Updating is re-running the same installer.
+Updating means re-running the same installer.
 
-> **Firewalls:** the laptop needs UDP `17893` (beacons) and TCP `17894`/`17895`
-> (links, pairing) open for the LAN fast path — a `policy drop` nftables/ufw
-> setup silently eats them. See [docs/murmurd.md](docs/murmurd.md#firewall).
+> **Firewalls:** the laptop needs UDP `17893` for discovery and TCP
+> `17894`/`17895` for links and pairing — a `policy drop` nftables/ufw setup
+> silently eats them. See [docs/murmurd.md](docs/murmurd.md#firewall).
 
-### Where it runs
+murmur does not emulate desktop interfaces; it uses them directly: freedesktop
+notifications for notification delivery, MPRIS2 for media, selection events for
+the clipboard, and systemd user units for the daemon. As a result, media keys,
+`playerctl`, waybar, and swaync cannot tell the phone apart from a local player.
+On top of that, there is waybar island — a live connectivity indicator and a
+floating player next to the bar.
 
-* **Any wlroots compositor or KDE Plasma** — full clipboard + presence support.
-  GNOME ships neither protocol: clipboard and idle detection idle out, everything
-  else works. `murmurd doctor` says exactly what your session exposes.
-* **The island is Hyprland-first** — waybar/swaync themselves are portable, but
-  popup positioning and hover-hotkeys speak `hyprctl`.
-* **VPNs on the phone break LAN reachability** — exclude murmur in your VPN
-  app's per-app settings, or pairing and the fast path fall back to the relay.
-* **LAN discovery is IPv4 broadcast** — cross-VLAN peers need `murmurctl dial <ip>`
-  or the relay.
-* **Live-only, bounded** — no offline queues or history: a frame is delivered
-  now or not at all. Payloads cap at 4 MiB.
+The network model is not built around a single path either. Direct LAN links
+and the relay run at the same time, duplicates and echo are filtered by the
+protocol, and Wi-Fi drops or address changes do not require manually reconnecting
+devices.
+
+## Documentation
+
+| I want to… | Go to |
+|---|---|
+| Install everything and pair the phone | [Phone pairing — visual guide](docs/pairing.md) |
+| Understand how it works inside | [Architecture](docs/architecture.md) |
+| Read the full design document | [Design doc](DESIGN.md) |
+| Run and administer the relay | [murmurs — relay](docs/murmurs.md) |
+| Configure the laptop, firewall, or non-interactive install | [murmurd — laptop daemon](docs/murmurd.md) |
+| Control the daemon, devices, and pairing | [murmurctl — CLI](docs/murmurctl.md) |
+| Install the waybar island | [murmurt — island](docs/murmurt.md) |
+| Read the Russian README | [README.ru.md](README.ru.md) |
+
+## Where it runs
+
+* **wlroots compositors and KDE Plasma** — full clipboard and presence support.
+  GNOME does not expose the needed protocols: clipboard and idle detection are
+  unavailable, everything else works. `murmurd doctor` shows exactly what your
+  session supports.
+* **Waybar island is Hyprland-first.** waybar/swaync themselves are portable,
+  but popup positioning and hover hotkeys speak through `hyprctl`.
+* **A VPN on the phone can break LAN reachability.** Exclude murmur in the VPN
+  app's per-app settings, or pairing and the LAN fast path will fall back to
+  the relay.
+* **LAN discovery uses IPv4 broadcast.** For peers in another VLAN, use
+  `murmurctl dial <ip>` or the relay.
+* **Live-only.** No offline queues or history: a frame is delivered now or never.
+  Payloads are capped at 4 MiB.
+
+## Comparison with alternatives
+
+| If you need… | Best fit |
+|---|---|
+| The widest feature set on one LAN: SMS, files, remote input, commands | KDE Connect / GSConnect |
+| Android + Linux outside one LAN, without someone else's cloud | murmur |
+| A zero-knowledge relay under your own control | murmur |
+| A pure serverless LAN family | murmur or KDE Connect |
+| Apple-only continuity | Apple Continuity |
+| Android + Windows | Microsoft Phone Link |
+
+murmur does not try to beat KDE Connect on feature count. It is a narrower
+tool: shared clipboard, two-way notifications, native media, and a live encrypted
+transport between Android and Linux. Within that scope, it does what LAN-only
+solutions do not: it keeps working after devices leave the same subnet and does
+not require trusting an intermediary.
 
 ---
 
