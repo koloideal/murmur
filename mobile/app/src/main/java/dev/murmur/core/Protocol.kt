@@ -230,6 +230,8 @@ sealed class Msg {
         val seq: Long,
         val key: Boolean,
         val config: Boolean = false,
+        /** Phone wallclock (ms) at encoder dequeue — latency telemetry. */
+        val ts: Long = 0,
         val data_b64: String,
     ) : Msg()
 
@@ -238,6 +240,24 @@ sealed class Msg {
     @Serializable
     @SerialName("screen_request")
     object ScreenRequest : Msg()
+
+    /** Laptop → phone: stop mirroring — the viewer window closed. */
+    @Serializable
+    @SerialName("screen_stop")
+    object ScreenStop : Msg()
+
+    /** Laptop → phone: encoder must emit an IDR right now (FIR). Sent
+     *  when a seq gap means the reference chain is broken — recovery in
+     *  one frame instead of up to a GOP of frozen video. */
+    @Serializable
+    @SerialName("screen_keyframe_request")
+    object ScreenKeyframeRequest : Msg()
+
+    /** Laptop → phone: "my UDP media socket listens here" — the phone
+     *  mirrors onto this endpoint whenever a direct route exists. */
+    @Serializable
+    @SerialName("screen_udp_endpoint")
+    data class ScreenUdpEndpoint(val udp_port: Int) : Msg()
 
     /** Rust `ScreenCommand { #[serde(flatten)] op: ScreenOp }` — flat
      *  fields, exactly like MediaCommand. */

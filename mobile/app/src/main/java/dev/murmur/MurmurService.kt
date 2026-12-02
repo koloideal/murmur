@@ -435,8 +435,71 @@ class MurmurService : Service() {
     }
 
     /** Seal and enqueue an E2E message. */
+    private fun mediaPlaintext(seq: Long, ts: Long, key: Boolean, config: Boolean, bytes: ByteArray) =
+        dev.murmur.core.MediaFrameCodec.encode(seq = seq, ts = ts, key = key, config = config, payload = bytes)
+
+    /** The hot media path: encoder bytes go wire-ward without a single
+     *  base64 round trip — straight into the canonical binary frame,
+     *  one seal, done. Shares seq allocation and both transports with
+     *  [send]; the conflation slot semantics are identical. */
+    fun sendScreenFrame(seq: Long, ts: Long, key: Boolean, config: Boolean, bytes: ByteArray, to: String = Envelope.ALL) {
+        val pt = mediaPlaintext(seq, ts, key, config, bytes)
+        if (pt.size > Envelope.MAX_PAYLOAD) return
+
+        // Routing discipline for media: a laptop reachable over a direct
+        // link AND advertising a UDP endpoint gets lossy datagrams —
+        // the transport live video is shaped for. Everyone else gets the
+        // guaranteed envelope path exactly as before. A laptop must
+        // never receive the same frame over both: duplicate seq numbers
+        // read as corruption downstream and would fire FIR storms.
+        val laptops = secrets.roster.filter { it.value.second == "laptop" }.keys
+        val udpCovered = mutableSetOf<String>()
+        if (to == Envelope.ALL) {
+            for (lap in laptops) {
+                val port = dev.murmur.core.UdpMediaPlane.endpointFor(lap) ?: continue
+                val addr = lan.peerAddr(lap) ?: continue
+                dev.murmur.core.UdpMediaPlane.sendFrame(this.key, addr, port, seq, ts, key, config, bytes)
+                udpCovered += lap
+            }
+        }
+        val targets = laptops.filter { it !in udpCovered }
+        if (udpCovered.isEmpty() || targets.isNotEmpty() || laptops.isEmpty()) {
+            val env = Envelope(
+                v = Envelope.VERSION,
+                from = secrets.deviceId!!,
+                to = to,
+                seq = if (::relay.isInitialized) relay.nextSeq() else localSeq.getAndIncrement(),
+                payload = Base64.encodeToString(this.key.seal(pt), Base64.NO_WRAP),
+            )
+            if (laptops.isEmpty() || udpCovered.isEmpty()) {
+                // No routing information yet — broadcast exactly as the
+                // classic path did; dedupe absorbs any overlap.
+                lan.sendIfPeer(env.toJson(), to, "screen")
+                if (::relay.isInitialized) relay.sendEnv(env)
+            } else {
+                // UDP covered part of the audience: the rest get unicast
+                // envelopes — the broadcast would double-deliver.
+                for (lap in targets) {
+                    val uni = env.copy(to = lap)
+                    lan.sendIfPeer(uni.toJson(), lap, "screen")
+                    if (::relay.isInitialized) relay.sendEnv(uni)
+                }
+            }
+        }
+    }
+
     fun send(msg: Msg, to: String = Envelope.ALL) {
-        val pt = protoJson.encodeToString(Msg.serializer(), msg).encodeToByteArray()
+        // Media frames seal as canonical binary — never JSON+base64.
+        // At 30fps the serialization tax would be paid 30 times a second
+        // here and again on every laptop; control traffic keeps JSON
+        // because its cost is irrelevant and its readability is not.
+        val pt = when (msg) {
+            is Msg.ScreenFrame -> mediaPlaintext(
+                msg.seq, msg.ts, msg.key, msg.config,
+                android.util.Base64.decode(msg.data_b64, android.util.Base64.NO_WRAP),
+            )
+            else -> protoJson.encodeToString(Msg.serializer(), msg).encodeToByteArray()
+        }
         if (pt.size > Envelope.MAX_PAYLOAD) {
             android.util.Log.w("MurmurService",
                 "message over wire cap (${pt.size}B > ${Envelope.MAX_PAYLOAD}B) — dropped")
@@ -453,7 +516,12 @@ class MurmurService : Service() {
         // the relay copy is authoritative and gets deduped on receipt —
         // a silently dead link can never eat a frame. A serverless
         // family has no relay at all — links are the whole transport.
-        lan.sendIfPeer(env.toJson(), to)
+        // Live video is replaceable state: the LAN writer conflates it
+        // per peer, so transient congestion costs a dropped frame the
+        // viewer heals at the next keyframe — instead of permanent
+        // playback lag from a backlog that can never drain.
+        val slot = if (msg is Msg.ScreenFrame) "screen" else null
+        lan.sendIfPeer(env.toJson(), to, slot)
         if (::relay.isInitialized) relay.sendEnv(env)
     }
 

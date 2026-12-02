@@ -13,6 +13,8 @@ import android.graphics.Rect
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.media.Image
+import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.IBinder
@@ -49,7 +51,7 @@ class ScreenMirrorService : Service() {
     private var projection: MediaProjection? = null
     private var display: android.hardware.display.VirtualDisplay? = null
     private var codec: MediaCodec? = null
-    private var inputSurface: Surface? = null
+    private var reader: ImageReader? = null
 
     /** Current physical screen, refreshed on rotation. */
     private var displayBounds = Rect(1080, 2400, 0, 0)
@@ -74,6 +76,7 @@ class ScreenMirrorService : Service() {
     override fun onCreate() {
         super.onCreate()
         active.value = true
+        instance = this
         applicationContext.registerComponentCallbacks(configCallbacks)
         // If a laptop's request notification led here, it has served.
         getSystemService(NotificationManager::class.java)
@@ -138,30 +141,51 @@ class ScreenMirrorService : Service() {
         captureW = w
         captureH = h
 
+        // Input BUFFERS, not an input surface — this is the entire point
+        // of the capture redesign. A surface would be fed by SurfaceFlinger
+        // at the panel's refresh rate (120Hz here) with no way to throttle
+        // it, and every downstream layer would drown in four times the
+        // work a mirror can use. Sitting between the display and the
+        // encoder, this service samples the newest frame at a fixed 30fps
+        // cadence and drops everything in between — the one place in the
+        // whole pipeline where dropping frames is legal, because the
+        // H.264 reference chain has not been born yet.
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_SECONDS)
+            // Encoder-side latency budget: without these the vendor
+            // pipeline is free to hold several frames of lookahead —
+            // invisible in a recording, fatal in a live mirror.
+            setInteger(MediaFormat.KEY_LATENCY, 0)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = enc.createInputSurface()
         enc.start()
         codec = enc
-        inputSurface = surface
+
+        // maxImages is tiny on purpose: the virtual display keeps producing
+        // into the queue, and acquireLatestImage below discards everything
+        // but the freshest frame — throttle by construction, not by policy.
+        val ir = ImageReader.newInstance(w, h, android.graphics.ImageFormat.YUV_420_888, 3)
+        reader = ir
 
         display = proj.createVirtualDisplay(
             "murmur-screen",
             w, h,
             resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface,
+            ir.surface,
             null, null,
         )
 
         sendState()
+        scope.launch(Dispatchers.IO) { inputLoop(enc, ir) }
         scope.launch(Dispatchers.IO) { outputLoop(enc) }
+        statLoop()
     }
 
     private fun screenBounds(): Rect =
@@ -192,6 +216,98 @@ class ScreenMirrorService : Service() {
         )
     }
 
+    /**
+     * The throttle loop — the heart of the capture redesign. Ticks at a
+     * fixed cadence, takes only the NEWEST frame the display produced
+     * since the last tick (acquireLatestImage discards the rest — exactly
+     * the semantics a live mirror wants), copies its planes into the
+     * encoder's input buffer and moves on. Everything the 120Hz panel
+     * produces between ticks dies here, before encoding — the only place
+     * in the pipeline where frame drops are legal.
+     */
+    private fun inputLoop(enc: MediaCodec, ir: ImageReader) {
+        val intervalNs = 1_000_000_000L / FPS
+        var nextDue = System.nanoTime()
+        while (scope.isActive && enc == codec) {
+            val now = System.nanoTime()
+            val waitNs = nextDue - now
+            if (waitNs > 1_000_000L) {
+                Thread.sleep(waitNs / 1_000_000L)
+            }
+            // Fixed cadence without drift; if a tick overran, resync
+            // rather than bursting to "catch up" — bursts defeat the throttle.
+            nextDue += intervalNs
+            if (nextDue < System.nanoTime() - intervalNs) {
+                nextDue = System.nanoTime() + intervalNs
+            }
+            val img = ir.acquireLatestImage() ?: continue
+            try {
+                val idx = try {
+                    enc.dequeueInputBuffer(5_000)
+                } catch (_: Exception) {
+                    break
+                }
+                if (idx < 0) {
+                    // Encoder input full — the frame dies unencoded,
+                    // which is correct: backpressure before the reference
+                    // chain exists is free, after it is corruption.
+                    Stat.inputDropped++
+                    continue
+                }
+                val dst = enc.getInputImage(idx)
+                if (dst == null) {
+                    enc.queueInputBuffer(idx, 0, 0, 0, 0)
+                    continue
+                }
+                copyYuv(img, dst)
+                val tsUs = img.timestamp / 1_000
+                enc.queueInputBuffer(idx, 0, captureW * captureH * 3 / 2, tsUs, 0)
+                Stat.inputFrames++
+            } finally {
+                img.close()
+            }
+        }
+    }
+
+    /**
+     * Plane-wise YUV copy honoring strides on both sides. Fast path is a
+     * row bulk-copy whenever both planes are tightly packed; the per-pixel
+     * fallback exists for semi-planar layouts (pixelStride 2), which some
+     * encoders use for chroma. Rows never trust the buffer's remaining():
+     * rowStride can exceed width, so positioning is absolute.
+     */
+    private fun copyYuv(src: Image, dst: Image) {
+        val w = captureW
+        val h = captureH
+        for (plane in 0..2) {
+            val sp = src.planes[plane]
+            val dp = dst.planes[plane]
+            val pw = if (plane == 0) w else w / 2
+            val ph = if (plane == 0) h else h / 2
+            val sb = sp.buffer.duplicate()
+            val db = dp.buffer.duplicate()
+            if (sp.pixelStride == 1 && dp.pixelStride == 1) {
+                val row = ByteArray(pw)
+                for (y in 0 until ph) {
+                    sb.position(y * sp.rowStride)
+                    sb.get(row, 0, pw)
+                    db.position(y * dp.rowStride)
+                    db.put(row, 0, pw)
+                }
+            } else {
+                for (y in 0 until ph) {
+                    var sOff = y * sp.rowStride
+                    var dOff = y * dp.rowStride
+                    for (x in 0 until pw) {
+                        db.put(dOff, sb.get(sOff))
+                        sOff += sp.pixelStride
+                        dOff += dp.pixelStride
+                    }
+                }
+            }
+        }
+    }
+
     private fun outputLoop(enc: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         var seq = 0L
@@ -216,7 +332,7 @@ class ScreenMirrorService : Service() {
                             b.get(bytes, off, n)
                             off += n
                         }
-                        sendFrame(seq++, key = true, config = true, bytes)
+                        sendFrame(seq++, key = true, config = true, bytes, System.currentTimeMillis())
                     }
                 }
                 idx >= 0 -> {
@@ -229,7 +345,11 @@ class ScreenMirrorService : Service() {
                         buf.get(bytes)
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                         val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                        sendFrame(seq++, key, config, bytes)
+                        // Wallclock at the encoder output — the zero point
+                        // of the end-to-end latency measurement.
+                        sendFrame(seq++, key, config, bytes, System.currentTimeMillis())
+                        Stat.framesEncoded++
+                        Stat.bytesEncoded += n
                     }
                     enc.releaseOutputBuffer(idx, false)
                 }
@@ -237,33 +357,61 @@ class ScreenMirrorService : Service() {
         }
     }
 
-    private fun sendFrame(seq: Long, key: Boolean, config: Boolean = false, bytes: ByteArray) {
+    private fun sendFrame(seq: Long, key: Boolean, config: Boolean = false, bytes: ByteArray, ts: Long) {
         val svc = MurmurService.instance ?: run {
             scope.launch(Dispatchers.Main) { stopSelf() }
             return
         }
-        svc.send(
-            Msg.ScreenFrame(
-                seq = seq,
-                key = key,
-                config = config,
-                data_b64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
-            )
-        )
+        val t0 = System.nanoTime()
+        svc.sendScreenFrame(seq = seq, ts = ts, key = key, config = config, bytes = bytes)
+        // Serialization + seal cost per frame: if this approaches the
+        // 33ms frame budget the encoder output itself backs up.
+        Stat.sendCostNanos += System.nanoTime() - t0
+    }
+
+    /** Pipeline telemetry — logcat every 2s while streaming. The numbers
+     *  that matter: encode rate vs the encoder's own pace, and how long
+     *  serialization+sealing keeps the output loop busy per frame. */
+    object Stat {
+        @Volatile var framesEncoded = 0L
+        @Volatile var bytesEncoded = 0L
+        @Volatile var sendCostNanos = 0L
+        @Volatile var inputFrames = 0L
+        @Volatile var inputDropped = 0L
+    }
+
+    private fun statLoop() {
+        scope.launch(Dispatchers.IO) {
+            var lastFrames = 0L
+            var lastBytes = 0L
+            var lastCost = 0L
+            while (scope.isActive) {
+                kotlinx.coroutines.delay(2_000)
+                val f = Stat.framesEncoded; val b = Stat.bytesEncoded; val c = Stat.sendCostNanos
+                val df = f - lastFrames; val db = b - lastBytes; val dc = c - lastCost
+                lastFrames = f; lastBytes = b; lastCost = c
+                val perFrameMs = if (df > 0) dc / df / 1_000_000.0 else 0.0
+                val inf = Stat.inputFrames; val ind = Stat.inputDropped
+                android.util.Log.i("murmur-screen",
+                    "phone: encode ${df / 2}fps ${db / 2 / 1024}KB/s send-cost %.1fms/frame in ${inf / 2}fps drop+$ind".format(perFrameMs))
+                Stat.inputFrames = 0; Stat.inputDropped = 0
+            }
+        }
     }
 
     override fun onDestroy() {
         active.value = false
+        if (instance === this) instance = null
         runCatching { applicationContext.unregisterComponentCallbacks(configCallbacks) }
         runCatching { projection?.unregisterCallback(projectionCallback) }
         runCatching { display?.release() }
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
-        inputSurface?.release()
+        runCatching { reader?.close() }
         projection?.stop()
         display = null
         codec = null
-        inputSurface = null
+        reader = null
         scope.cancel()
         super.onDestroy()
     }
@@ -272,13 +420,36 @@ class ScreenMirrorService : Service() {
         private const val CHANNEL_ID = "murmur.screen"
         private const val NOTIF_ID = 10
         private const val ACTION_STOP = "dev.murmur.screen.STOP"
-        private const val MAX_EDGE = 1280
+        // Sized to the viewer, not the panel: the laptop window renders the
+        // mirror at the phone's physical size (~378x824 of interior), so
+        // capturing far above it only multiplies encode, wire, decode and
+        // upload cost per frame — the difference between a pipeline that
+        // keeps up with a 120Hz display and one drowning in its backlog.
+        private const val MAX_EDGE = 800
         private const val BITRATE = 2_500_000
         private const val FPS = 30
         private const val I_FRAME_SECONDS = 2
 
         /** Dashboard truth — the card flips on capture start/stop. */
         val active = MutableStateFlow(false)
+
+        /** The live service instance, for out-of-band encoder pokes. */
+        var instance: ScreenMirrorService? = null
+
+        /** FIR: force the next encoded frame to be an IDR. Safe when
+         *  idle — the codec reference is null-checked inside. */
+        fun requestKeyframe() {
+            val svc = instance ?: return
+            val enc = svc.codec ?: return
+            try {
+                enc.setParameters(android.os.Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                })
+                android.util.Log.i("murmur-screen", "FIR: sync frame requested")
+            } catch (e: Exception) {
+                android.util.Log.w("murmur-screen", "FIR failed: $e")
+            }
+        }
 
         fun start(ctx: Context) {
             ctx.startActivity(Intent(ctx, ScreenMirrorActivity::class.java))

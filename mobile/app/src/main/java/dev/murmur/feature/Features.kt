@@ -159,13 +159,22 @@ class PresenceFeature(private val table: PresenceTable) : Feature {
  *  PendingIntent is the legitimate path — background activity starts
  *  are blocked since Android 10. */
 class ScreenFeature(private val ctx: Context) : Feature {
-    override val consumes = setOf("screen_command", "screen_request")
+    override val consumes = setOf("screen_command", "screen_request", "screen_stop", "screen_keyframe_request", "screen_udp_endpoint")
 
     override fun onMessage(from: String, msg: Msg) {
         when (msg) {
             is Msg.ScreenCommand ->
                 dev.murmur.screen.ScreenControlService.instance?.execute(msg)
-            is Msg.ScreenRequest -> postRequestNotification()
+            is Msg.ScreenRequest -> {
+                android.util.Log.i("murmur-screen", "screen_request received — posting notification")
+                postRequestNotification()
+            }
+            is Msg.ScreenStop ->
+                dev.murmur.screen.ScreenMirrorService.stop(ctx)
+            is Msg.ScreenKeyframeRequest ->
+                dev.murmur.screen.ScreenMirrorService.requestKeyframe()
+            is Msg.ScreenUdpEndpoint ->
+                dev.murmur.core.UdpMediaPlane.setEndpoint(from, msg.udp_port)
             else -> Unit
         }
     }

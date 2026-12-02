@@ -2,10 +2,18 @@ package dev.murmur.ui.widgets
 
 import android.content.Intent
 import android.provider.Settings
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ScreenShare
 import androidx.compose.material3.Button
@@ -46,35 +54,75 @@ fun ScreenCard() {
     }
 
     FeatureCard("screen", Icons.Outlined.ScreenShare) {
-        Text(
-            if (active) "mirroring to your laptops" else "share the phone screen on a laptop",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        androidx.compose.foundation.layout.Spacer(androidx.compose.ui.Modifier.width(10.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // A live dot in the family's accent colour when frames flow —
+                // readable at a glance, no text parsing needed.
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .background(
+                            if (active) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant,
+                            CircleShape,
+                        )
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    if (active) "mirroring to your laptops"
+                    else "share the phone screen on a laptop",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             if (active) {
-                OutlinedButton(onClick = { ScreenMirrorService.stop(ctx) }) {
-                    Text("stop")
+                OutlinedButton(
+                    onClick = { ScreenMirrorService.stop(ctx) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("stop mirroring")
                 }
             } else {
-                Button(onClick = { ScreenMirrorService.start(ctx) }) {
-                    Text("start mirror")
+                Button(
+                    onClick = { ScreenMirrorService.start(ctx) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("start mirroring")
                 }
             }
-        }
-        if (!controlEnabled) {
-            androidx.compose.foundation.layout.Spacer(androidx.compose.ui.Modifier.width(8.dp))
-            Text(
-                "remote control is off — enable murmur in accessibility settings for taps and swipes",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            androidx.compose.foundation.layout.Spacer(androidx.compose.ui.Modifier.width(8.dp))
-            OutlinedButton(onClick = {
-                ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }) {
-                Text("open accessibility")
+
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant,
+                        MaterialTheme.shapes.small,
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "remote control",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        if (controlEnabled) "on — laptops can tap, swipe and type"
+                        else "off — taps and swipes from laptops won't land",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (!controlEnabled) {
+                    Spacer(Modifier.width(12.dp))
+                    OutlinedButton(onClick = {
+                        ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }) {
+                        Text("enable")
+                    }
+                }
             }
         }
     }

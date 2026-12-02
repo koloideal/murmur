@@ -104,16 +104,48 @@ class LanLink(
         peersFlow.value = links.mapValues { it.value.rttMs ?: 0L }
     }
 
-    /** A queued socket write tagged with its target peer. */
-    private class Write(val peer: String, val bytes: ByteArray)
+    /** A queued socket write tagged with its target peer. [slot] marks
+     *  replaceable state (live video): a newer write in the same
+     *  (peer, slot) purges the stale one still sitting in the deque —
+     *  the wire must never spend time on a frame the viewer would
+     *  immediately supersede. Without this an UNLIMITED queue turns any
+     *  jitter into permanent playback lag: once producer and drain rates
+     *  match, a backlog never shrinks on its own. */
+    private class Write(val peer: String, val bytes: ByteArray, val slot: String? = null)
 
     /** One writer owns every link's socket: media/notification
      *  callbacks run on the main thread, where a socket write is a
      *  fatal NetworkOnMainThreadException — a send from any thread is
-     *  just a queue push, and writes can't interleave mid-line. */
-    private val writeQ = kotlinx.coroutines.channels.Channel<Write>(
-        kotlinx.coroutines.channels.Channel.UNLIMITED,
+     *  just a queue push, and writes can't interleave mid-line.
+     *  A deque (not a Channel) so slotted writes can be purged;
+     *  [writeSignal] is the wake-up, conflated because the drain is
+     *  always the whole deque. */
+    private val writeDeque = java.util.ArrayDeque<Write>()
+    private val writeSignal = kotlinx.coroutines.channels.Channel<Unit>(
+        kotlinx.coroutines.channels.Channel.CONFLATED,
     )
+
+    @Volatile private var statPurged = 0L
+    @Volatile private var statWritten = 0L
+    @Volatile private var statMaxDepth = 0
+
+    private fun enqueueWrite(w: Write) {
+        synchronized(writeDeque) {
+            if (w.slot != null) {
+                val it = writeDeque.iterator()
+                while (it.hasNext()) {
+                    val x = it.next()
+                    if (x.peer == w.peer && x.slot == w.slot) {
+                        it.remove()
+                        statPurged++
+                    }
+                }
+            }
+            writeDeque.add(w)
+            if (writeDeque.size > statMaxDepth) statMaxDepth = writeDeque.size
+        }
+        writeSignal.trySend(Unit)
+    }
 
     /** Keepalives jump the data queue — a pong waiting behind a media
      *  burst measures queue depth, not link latency. */
@@ -131,6 +163,20 @@ class LanLink(
         supervise("ping") { pingLoop() }
         supervise("writer") { writerLoop() }
         supervise("dial") { dialLoop() }
+        supervise("qstat") {
+            var lastP = 0L; var lastW = 0L
+            while (true) {
+                delay(2_000)
+                val depth = synchronized(writeDeque) { writeDeque.size }
+                val p = statPurged; val w = statWritten
+                // Depth + purge rate are the backlog thermometer: depth
+                // pinned above zero means the wire drains slower than
+                // the encoder produces — the lag lives HERE.
+                Log.i(TAG, "qstat depth=$depth max=$statMaxDepth purged+${p - lastP} writes+${w - lastW}")
+                lastP = p; lastW = w
+                statMaxDepth = depth
+            }
+        }
     }
 
     /** Loops are the whole transport — an exception or an accidental
@@ -173,11 +219,17 @@ class LanLink(
      * link. `false` just means "no early copy"; the caller always sends
      * over the relay regardless.
      */
-    fun sendIfPeer(envJson: String, to: String): Boolean {
+    /** Remote IP of a live direct link, if one exists — the UDP media
+     *  plane targets it. Null means no direct route: the caller falls
+     *  back to guaranteed transport. */
+    fun peerAddr(peer: String): java.net.InetAddress? =
+        (links[peer]?.sock?.remoteSocketAddress as? java.net.InetSocketAddress)?.address
+
+    fun sendIfPeer(envJson: String, to: String, slot: String? = null): Boolean {
         val bytes = (envJson + "\n").toByteArray()
         return if (to == Envelope.ALL) {
             if (links.isEmpty()) return false
-            for (p in links.keys) writeQ.trySend(Write(p, bytes))
+            for (p in links.keys) enqueueWrite(Write(p, bytes, slot))
             true
         } else {
             val link = links[to]
@@ -185,10 +237,10 @@ class LanLink(
                 // No direct link — flood every link: a transit peer's
                 // forward path still carries it the last hop.
                 if (links.isEmpty()) return false
-                for (p in links.keys) writeQ.trySend(Write(p, bytes))
+                for (p in links.keys) enqueueWrite(Write(p, bytes, slot))
                 return true
             }
-            writeQ.trySend(Write(to, bytes))
+            enqueueWrite(Write(to, bytes, slot))
             true
         }
     }
@@ -204,20 +256,24 @@ class LanLink(
         val bytes = (env.toJson() + "\n").toByteArray()
         for ((peer, l) in links) {
             if (peer == env.from || l.sock === arrived) continue
-            writeQ.trySend(Write(peer, bytes))
+            enqueueWrite(Write(peer, bytes))
         }
     }
 
-    /** The links' only writer — [hiQ] jumps [writeQ]: a keepalive
+    /** The links' only writer — [hiQ] jumps the data deque: a keepalive
      *  never waits behind queued media/notification traffic, so the
      *  RTT reflects the wire, not the backlog. */
     private suspend fun writerLoop() {
         while (true) {
-            val w = kotlinx.coroutines.selects.select<Write> {
-                hiQ.onReceive { it }
-                writeQ.onReceive { it }
+            kotlinx.coroutines.selects.select<Unit> {
+                hiQ.onReceive { writeOne(it) }
+                writeSignal.onReceive {
+                    while (true) {
+                        val w = synchronized(writeDeque) { writeDeque.poll() } ?: break
+                        writeOne(w)
+                    }
+                }
             }
-            writeOne(w)
             // Drain any hi backlog before blocking again.
             while (true) {
                 val h = hiQ.tryReceive().getOrNull() ?: break
@@ -227,6 +283,7 @@ class LanLink(
     }
 
     private fun writeOne(w: Write) {
+        statWritten++
         val l = links[w.peer] ?: return
         runCatching {
             l.out.write(w.bytes)
