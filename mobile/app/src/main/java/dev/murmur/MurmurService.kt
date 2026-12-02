@@ -220,7 +220,7 @@ class MurmurService : Service() {
         hub.wire(ClipboardFeature(this, secrets) { activeDevice() })
         hub.wire(MediaFeature(media))
         hub.wire(NotifyFeature(secrets))
-        hub.wire(dev.murmur.feature.ScreenFeature())
+        hub.wire(dev.murmur.feature.ScreenFeature(this))
         // The notification listener often binds before this service
         // finishes starting (and its connect-time repost then no-ops on
         // the null instance). Once wired, convergence is our job too.

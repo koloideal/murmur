@@ -75,6 +75,9 @@ class ScreenMirrorService : Service() {
         super.onCreate()
         active.value = true
         applicationContext.registerComponentCallbacks(configCallbacks)
+        // If a laptop's request notification led here, it has served.
+        getSystemService(NotificationManager::class.java)
+            .cancel(dev.murmur.feature.ScreenFeature.NOTIF_ID)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

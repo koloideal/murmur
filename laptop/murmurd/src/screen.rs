@@ -19,6 +19,20 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+/// Unix seconds of the latest frame — the ctl status hook is a plain
+/// fn pointer and can't capture the bus; the daemon is a singleton,
+/// so a static carries "is the mirror live" just fine.
+static LAST_FRAME_TS: AtomicU64 = AtomicU64::new(0);
+
+fn streaming() -> bool {
+    let ts = LAST_FRAME_TS.load(Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ts != 0 && now.saturating_sub(ts) < 4
+}
+
 #[derive(Clone)]
 struct Frame {
     seq: u64,
@@ -108,7 +122,7 @@ impl Bus {
 
 pub fn feature() -> Feature {
     Feature::new("screen", &["screen_state", "screen_frame"], |ctx| Box::pin(run(ctx)))
-        .with_status(|_| json!({"socket": sock_path()}))
+        .with_status(|_| json!({"socket": sock_path(), "streaming": streaming()}))
 }
 
 fn sock_path() -> std::path::PathBuf {
@@ -169,6 +183,13 @@ fn handle_wire(bus: &Arc<Bus>, from: DeviceId, msg: &Message) {
             }).to_string());
         }
         Message::ScreenFrame { seq, key, config, data_b64 } => {
+            LAST_FRAME_TS.store(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                Ordering::Relaxed,
+            );
             {
                 let mut inner = bus.inner.lock().unwrap();
                 inner.phone = Some(from);
@@ -260,6 +281,28 @@ fn handle_viewer_line(bus: &Arc<Bus>, shared: &Arc<Shared>, line: &str) {
         "text" => v["text"].as_str().map(|text| ScreenOp::Text {
             text: text.chars().take(4096).collect(),
         }),
+        "request" => {
+            // No op to execute — ask every phone in the roster (usually
+            // exactly one) to surface the capture consent. Works before
+            // any stream exists: that's the whole point.
+            let phones: Vec<DeviceId> = shared
+                .roster
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, m)| m.kind == murmur_proto::DeviceKind::Phone)
+                .map(|(id, _)| *id)
+                .collect();
+            if phones.is_empty() {
+                warn!("screen request ignored — no phones in the family");
+            }
+            for phone in phones {
+                if let Err(e) = shared.send(Route::Device(phone), &Message::ScreenRequest) {
+                    warn!("screen request send: {e:#}");
+                }
+            }
+            return;
+        }
         _ => None,
     };
     let Some(op) = op else { return };

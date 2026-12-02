@@ -503,6 +503,64 @@ def clip_live():
         time.sleep(0.2)
 
 
+# --- screen ------------------------------------------------------------------
+# ▯ — a standing rectangle, the phone silhouette in the bar. Hidden
+# unless a phone is online; dim while idle, breathing accent while a
+# mirror actually streams. Click opens the viewer window — starting
+# the mirror is the button inside it (or the phone's dashboard card).
+
+SCREEN_POLL = 2.0
+
+
+def screen_status_fetch() -> bool | None:
+    """features.screen.streaming from ctl — None if the daemon is down."""
+    try:
+        res = ctl({"cmd": "status"})
+        if not res.get("ok"):
+            return None
+        return bool(
+            (res["data"] or {}).get("features", {}).get("screen", {}).get("streaming")
+        )
+    except Exception:
+        return None
+
+
+def screen_frame(streaming: bool, now: float) -> dict:
+    bg, fg, accent = theme_colors()
+    dim = _mix(bg, fg, 0.55)
+    if streaming:
+        k = (math.sin(now * 3.0) + 1) / 2
+        col = _hex(_mix(dim, accent, k))
+        tip = "phone screen is streaming"
+    else:
+        col = _hex(dim)
+        tip = "no mirror streaming"
+    tip += "\n\nclick — open the viewer (start button lives inside)"
+    return {"text": f'<span foreground="{col}">▯</span>',
+            "class": "screen", "tooltip": tip}
+
+
+def screen_live():
+    stream = {"at": 0.0, "v": False}
+    while True:
+        now = time.time()
+        st = murmur_state()
+        phone_online = bool(
+            st and any(x.get("kind") == "phone" and x.get("online")
+                       for x in st["peers"])
+        )
+        if not phone_online:
+            print(json.dumps({"text": "", "class": "hidden", "tooltip": ""},
+                             ensure_ascii=False), flush=True)
+            time.sleep(1.0)
+            continue
+        if now - stream["at"] >= SCREEN_POLL:
+            stream.update(v=bool(screen_status_fetch()), at=now)
+        print(json.dumps(screen_frame(stream["v"], now),
+                         ensure_ascii=False), flush=True)
+        time.sleep(0.25)
+
+
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "status"
     if what == "status-live":
@@ -513,6 +571,8 @@ if __name__ == "__main__":
         media_live()
     elif what == "clip-live":
         clip_live()
+    elif what == "screen-live":
+        screen_live()
     else:
         out = {"status": status}[what]()
         print(json.dumps(out, ensure_ascii=False))

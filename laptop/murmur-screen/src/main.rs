@@ -259,27 +259,54 @@ impl eframe::App for ScreenApp {
                     egui::Color32::WHITE,
                 );
             } else {
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "waiting for the phone mirror…",
-                    egui::FontId::proportional(18.0),
-                    egui::Color32::GRAY,
-                );
+                // No stream yet — the confirmation step lives right here:
+                // one click asks the phone, the OS consent dialog answers
+                // there, frames arrive in this same window.
+                ui.allocate_ui_at_rect(rect, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            egui::RichText::new("no mirror is streaming")
+                                .size(17.0)
+                                .color(egui::Color32::GRAY),
+                        );
+                        ui.add_space(12.0);
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("start mirroring").size(16.0),
+                            ))
+                            .clicked()
+                        {
+                            self.send(json!({"type": "request"}));
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "the phone asks its per-session capture consent —\nconfirm it there, video appears here",
+                            )
+                            .size(12.0)
+                            .color(egui::Color32::DARK_GRAY),
+                        );
+                    });
+                });
             }
 
-            if response.clicked() {
+            // Input only makes sense with a stream — without geometry
+            // and a phone there is nothing to control, and the start
+            // button must not leak a phantom tap into the fresh stream.
+            let streaming = self.texture.is_some();
+
+            if streaming && response.clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let (x, y) = self.to_phone_norm(pos, rect);
                     self.send(json!({"type": "tap", "x": x, "y": y}));
                 }
             }
-            if response.drag_started() {
+            if streaming && response.drag_started() {
                 if let Some(pos) = response.interact_pointer_pos() {
                     self.drag_start = Some((pos, Instant::now()));
                 }
             }
-            if response.drag_stopped() {
+            if streaming && response.drag_stopped() {
                 if let (Some((start, t0)), Some(end)) = (self.drag_start, response.interact_pointer_pos()) {
                     let (x1, y1) = self.to_phone_norm(start, rect);
                     let (x2, y2) = self.to_phone_norm(end, rect);

@@ -188,6 +188,12 @@ pub enum Message {
         data_b64: String,
     },
 
+    /// Laptop → phone: ask the phone to start mirroring. The OS
+    /// requires per-session consent on the phone itself — this only
+    /// saves finding the app: a high-priority notification taps
+    /// straight into the system capture dialog.
+    ScreenRequest,
+
     /// Laptop → phone: a remote-control op. Gestures use normalized
     /// 0..1 coordinates relative to the *physical* display.
     ScreenCommand {
@@ -244,6 +250,7 @@ impl Message {
             Message::ScreenState { .. } => "screen_state",
             Message::ScreenFrame { .. } => "screen_frame",
             Message::ScreenCommand { .. } => "screen_command",
+            Message::ScreenRequest => "screen_request",
         }
     }
 }

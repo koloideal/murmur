@@ -20,6 +20,11 @@ commits that shipped in each release.
   replayed, so the window opens mid-stream without a restart.
 - `murmurctl screen` opens the viewer; install-client.sh and release
   artifacts ship the `murmur-screen` binary alongside the others.
+- Mirror start flow: `ScreenRequest` — the viewer's "start mirroring"
+  button asks the phone over the wire, the phone posts a high-priority
+  notification tapping straight into the OS capture consent. waybar
+  island gains a ▯ screen widget: hidden without an online phone,
+  breathing accent while streaming, click opens the viewer.
 
 ## [1.0.0-alpha] — 2026-12-02
 

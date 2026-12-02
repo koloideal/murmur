@@ -23,17 +23,24 @@ below.
 
 ## Using it
 
-1. **Enable remote control once** (optional — mirroring works without
-   it): Android settings → accessibility → *murmur screen control*.
-   This is a hard OS rule — no app can enable its own accessibility
-   service. Since murmur installs over adb, the service is *not* hidden
-   behind Android 13+ restricted settings.
-2. **Start mirroring on the phone**: dashboard → screen card → start.
-   Android shows its capture-consent dialog — it requires that consent
-   *per session*, and murmur never tries to work around it. A persistent
-   notification with a stop action stays up while mirroring runs.
-3. **Open the window on a laptop**: `murmurctl screen` (or run
-   `murmur-screen` directly).
+One-time setup, optional (mirroring works without it — this is the
+remote-control half): Android settings → accessibility → *murmur screen
+control*. This is a hard OS rule — no app can enable its own
+accessibility service. Since murmur installs over adb, the service is
+*not* hidden behind Android 13+ restricted settings.
+
+Then the daily flow starts on the laptop:
+
+1. **Open the viewer** — `murmurctl screen`, or the ▯ widget in the
+   waybar island (visible whenever a phone is online).
+2. **Press "start mirroring"** in the window. The phone posts a
+   high-priority notification; tapping it lands directly in Android's
+   capture-consent dialog. The OS requires that consent *per session*
+   on the phone itself — murmur never works around it, the request
+   only saves you finding the app. You can equally start from the
+   phone's dashboard → screen card and skip the request entirely.
+3. A persistent notification with a stop action stays on the phone
+   while mirroring runs; the island widget breathes accent.
 
 In the window:
 
@@ -83,6 +90,7 @@ Three message variants in the family envelope (see
 ScreenState   phone → laptops   display_w/h + capture_w/h geometry
 ScreenFrame   phone → laptops   one H.264 access unit, base64; key=1 on IDR/config
 ScreenCommand laptop → phone    {op: tap|swipe|text} in normalized 0..1 coords
+ScreenRequest laptop → phone    please start mirroring — becomes a notification
 ```
 
 Coordinates are normalized against the *physical* display, so every
@@ -119,7 +127,11 @@ Viewer → daemon:
 {"type":"tap","x":0.5,"y":0.25}
 {"type":"swipe","x1":0.1,"y1":0.9,"x2":0.1,"y2":0.2,"duration_ms":250}
 {"type":"text","text":"hello"}
+{"type":"request"}
 ```
+
+`request` asks every phone in the family to surface its capture consent
+— it works before any stream exists, which is exactly when you need it.
 
 Input is dropped with a warning until the first `ScreenFrame` has
 arrived — before that the daemon doesn't know which phone to control.

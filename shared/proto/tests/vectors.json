@@ -114,6 +114,9 @@
     "t": "screen_frame"
   },
   {
+    "t": "screen_request"
+  },
+  {
     "op": "tap",
     "t": "screen_command",
     "x": 0.5,

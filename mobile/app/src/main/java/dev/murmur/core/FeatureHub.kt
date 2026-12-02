@@ -50,4 +50,5 @@ fun Msg.tag(): String = when (this) {
     is Msg.ScreenState -> "screen_state"
     is Msg.ScreenFrame -> "screen_frame"
     is Msg.ScreenCommand -> "screen_command"
+    is Msg.ScreenRequest -> "screen_request"
 }

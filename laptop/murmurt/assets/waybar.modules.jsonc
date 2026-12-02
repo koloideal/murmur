@@ -4,7 +4,7 @@
 
 "group/murmur": {
     "orientation": "horizontal",
-    "modules": ["custom/murmur-status", "custom/murmur-clip", "custom/murmur-media"]
+    "modules": ["custom/murmur-status", "custom/murmur-clip", "custom/murmur-screen", "custom/murmur-media"]
 },
 "custom/murmur-status": {
     "exec": "$HOME/.local/bin/murmur-island.py status-live",
@@ -15,6 +15,11 @@
     "exec": "$HOME/.local/bin/murmur-island.py clip-live",
     "return-type": "json",
     "on-click-right": "wl-copy --clear"
+},
+"custom/murmur-screen": {
+    "exec": "$HOME/.local/bin/murmur-island.py screen-live",
+    "return-type": "json",
+    "on-click": "$HOME/.local/bin/murmurctl screen"
 },
 "custom/murmur-media": {
     "exec": "$HOME/.local/bin/murmur-island.py media-live",

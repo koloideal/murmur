@@ -152,12 +152,52 @@ class PresenceFeature(private val table: PresenceTable) : Feature {
 }
 
 /** Remote-control ops from laptops — forwarded to the accessibility
- *  service the user enabled in system settings. */
-class ScreenFeature : Feature {
-    override val consumes = setOf("screen_command")
+ *  service the user enabled in system settings. ScreenRequest surfaces
+ *  as a high-priority notification tapping straight into the OS capture
+ *  consent: the dialog itself is a hard per-session OS rule, but the
+ *  user shouldn't have to go find the app for it. A notification
+ *  PendingIntent is the legitimate path — background activity starts
+ *  are blocked since Android 10. */
+class ScreenFeature(private val ctx: Context) : Feature {
+    override val consumes = setOf("screen_command", "screen_request")
+
     override fun onMessage(from: String, msg: Msg) {
-        if (msg is Msg.ScreenCommand) {
-            dev.murmur.screen.ScreenControlService.instance?.execute(msg)
+        when (msg) {
+            is Msg.ScreenCommand ->
+                dev.murmur.screen.ScreenControlService.instance?.execute(msg)
+            is Msg.ScreenRequest -> postRequestNotification()
+            else -> Unit
         }
+    }
+
+    private fun postRequestNotification() {
+        if (dev.murmur.screen.ScreenMirrorService.active.value) return
+        val mgr = ctx.getSystemService(android.app.NotificationManager::class.java)
+        mgr.createNotificationChannel(
+            android.app.NotificationChannel(
+                CHANNEL_ID, "screen mirror requests",
+                android.app.NotificationManager.IMPORTANCE_HIGH,
+            )
+        )
+        val open = android.app.PendingIntent.getActivity(
+            ctx, 0,
+            android.content.Intent(ctx, dev.murmur.screen.ScreenMirrorActivity::class.java),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val note = android.app.Notification.Builder(ctx, CHANNEL_ID)
+            .setContentTitle("screen mirror requested")
+            .setContentText("tap, then confirm the capture dialog")
+            .setSmallIcon(dev.murmur.R.drawable.ic_stat)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        mgr.notify(NOTIF_ID, note)
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "murmur.screen.requests"
+        /** Shared with ScreenMirrorService — starting the capture
+         *  cancels the request that led to it. */
+        const val NOTIF_ID = 11
     }
 }

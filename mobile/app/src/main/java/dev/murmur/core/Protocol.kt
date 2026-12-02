@@ -233,6 +233,12 @@ sealed class Msg {
         val data_b64: String,
     ) : Msg()
 
+    /** Laptop → phone: please start mirroring — surfaces as a
+     *  notification tapping into the OS capture consent. */
+    @Serializable
+    @SerialName("screen_request")
+    object ScreenRequest : Msg()
+
     /** Rust `ScreenCommand { #[serde(flatten)] op: ScreenOp }` — flat
      *  fields, exactly like MediaCommand. */
     @Serializable
