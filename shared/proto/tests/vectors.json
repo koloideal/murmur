@@ -104,17 +104,29 @@
     "data_b64": "aDI2NA==",
     "key": true,
     "seq": 7,
-    "t": "screen_frame"
+    "t": "screen_frame",
+    "ts": 1700000000000
   },
   {
     "config": false,
     "data_b64": "bmV4dA==",
     "key": false,
     "seq": 8,
-    "t": "screen_frame"
+    "t": "screen_frame",
+    "ts": 1700000000033
   },
   {
     "t": "screen_request"
+  },
+  {
+    "t": "screen_stop"
+  },
+  {
+    "t": "screen_keyframe_request"
+  },
+  {
+    "t": "screen_udp_endpoint",
+    "udp_port": 17896
   },
   {
     "op": "tap",

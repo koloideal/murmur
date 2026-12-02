@@ -80,7 +80,23 @@ impl Envelope {
         key: &FamilyKey,
         msg: &Message,
     ) -> anyhow::Result<Self> {
-        let pt = serde_json::to_vec(msg)?;
+        // Media frames travel sealed as canonical binary — JSON+base64
+        // would cost a millisecond-class serialization tax per frame
+        // per hop, and media is the only traffic where that matters.
+        // Everything else stays JSON: cheap, debuggable, correct.
+        let pt = match msg {
+            Message::ScreenFrame { seq, key: k, config, ts, data_b64 } => {
+                crate::media::MediaFrame {
+                    seq: *seq,
+                    ts: *ts,
+                    key: *k,
+                    config: *config,
+                    payload: data_b64.clone(),
+                }
+                .encode()
+            }
+            _ => serde_json::to_vec(msg)?,
+        };
         anyhow::ensure!(
             pt.len() <= crate::MAX_PAYLOAD,
             "message over wire cap ({}B > {}B) — dropped, never truncated",
@@ -122,6 +138,19 @@ impl Envelope {
     /// Decrypt payload into an E2E message.
     pub fn open(&self, key: &FamilyKey) -> anyhow::Result<Message> {
         let pt = key.open(&self.payload)?;
+        // Demux by magic: binary media frames never parse as JSON and
+        // JSON never starts with "MF\x01" — the check is exact.
+        if crate::media::MediaFrame::is_media(&pt) {
+            let (mf, _) = crate::media::MediaFrame::decode(&pt)
+                .ok_or_else(|| anyhow::anyhow!("truncated media frame"))?;
+            return Ok(Message::ScreenFrame {
+                seq: mf.seq,
+                key: mf.key,
+                config: mf.config,
+                ts: mf.ts,
+                data_b64: mf.payload,
+            });
+        }
         Ok(serde_json::from_slice(&pt)?)
     }
 

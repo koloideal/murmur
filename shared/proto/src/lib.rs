@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod envelope;
 pub mod id;
 pub mod invite;
+pub mod media;
 pub mod msg;
 pub mod rekey;
 

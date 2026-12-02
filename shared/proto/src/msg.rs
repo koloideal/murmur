@@ -1,6 +1,25 @@
 use crate::DeviceId;
 use serde::{Deserialize, Serialize};
 
+/// Base64-in-JSON for binary fields — the JSON wire shape stays a
+/// base64 string (golden vectors unchanged), while in-memory the data
+/// is raw bytes and the binary media path never pays the base64 tax.
+pub(crate) mod b64bytes {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(d)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(&s)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// E2E payload — always inside the sealed Envelope.payload.
 /// Serde enum tagged by `"t"`. New features = new variants.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,7 +204,17 @@ pub enum Message {
         /// from older phones still parse.
         #[serde(default)]
         config: bool,
-        data_b64: String,
+        /// Phone wallclock (ms) at encoder dequeue — end-to-end latency
+        /// telemetry. Cross-device wallclocks are NTP-close on a paired
+        /// family; a multi-second lag dwarfs any skew. Defaulted for
+        /// streams from older phones.
+        #[serde(default)]
+        ts: u64,
+        /// Raw H.264 access unit. On the JSON wire this is still a
+        /// base64 string (golden vectors); inside sealed envelopes it
+        /// never travels as JSON at all — see [`crate::media`].
+        #[serde(with = "b64bytes")]
+        data_b64: Vec<u8>,
     },
 
     /// Laptop → phone: ask the phone to start mirroring. The OS
@@ -193,6 +222,25 @@ pub enum Message {
     /// saves finding the app: a high-priority notification taps
     /// straight into the system capture dialog.
     ScreenRequest,
+
+    /// Laptop → phone: stop mirroring. Sent when the viewer window
+    /// closes — closing the window is the user's "I'm done watching",
+    /// and an unwatched capture is pure battery and privacy cost.
+    ScreenStop,
+
+    /// Laptop → phone: "my UDP media socket listens here". The phone
+    /// mirrors onto this endpoint whenever a direct route exists —
+    /// lossy, unordered, exactly what live video wants — while control
+    /// traffic and relayed paths keep the guaranteed TCP channel.
+    ScreenUdpEndpoint { udp_port: u32 },
+
+    /// Laptop → phone: request an immediate keyframe (FIR). Live video
+    /// over lossy transport needs fast recovery — waiting for the 2s
+    /// GOP boundary after a lost frame is an ice age. The phone pokes
+    /// the encoder with PARAMETER_KEY_REQUEST_SYNC_FRAME and the next
+    /// frame out is an IDR. Costs one fat frame, heals the picture
+    /// within a single frame interval.
+    ScreenKeyframeRequest,
 
     /// Laptop → phone: a remote-control op. Gestures use normalized
     /// 0..1 coordinates relative to the *physical* display.
@@ -249,8 +297,11 @@ impl Message {
             Message::KeyRotate { .. } => "key_rotate",
             Message::ScreenState { .. } => "screen_state",
             Message::ScreenFrame { .. } => "screen_frame",
+            Message::ScreenKeyframeRequest => "screen_keyframe_request",
+            Message::ScreenUdpEndpoint { .. } => "screen_udp_endpoint",
             Message::ScreenCommand { .. } => "screen_command",
             Message::ScreenRequest => "screen_request",
+            Message::ScreenStop => "screen_stop",
         }
     }
 }
