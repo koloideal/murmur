@@ -4,95 +4,112 @@
 ![Kotlin](https://img.shields.io/badge/kotlin-2.1-blue)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Device continuity между Android-телефоном и Linux-ноутбуками.
+**Device continuity для Android и Linux — encrypted, self-hosted и blazingly fast, written in Rust 🦀.**
 
-📚 [Документация](docs/) · [Дизайн-док](DESIGN.md) · 🌍 [README EN](README.md)
+murmur связывает телефон и ноутбуки в одну зашифрованную семью: общий буфер
+обмена, двусторонние уведомления с ответами и Android в роли MPRIS2-плеера
+на системной шине Linux. Трафик идёт через ваш zero-knowledge relay или напрямую
+по LAN — вообще без сервера.
 
-### Назначение
+XChaCha20-Poly1305, пейринг через ephemeral X25519 с проверкой SAS, freedesktop
+notifications, MPRIS2, systemd user units и failover на уровне протокола — всё
+это собрано так, чтобы не разваливаться на нестабильных сетях. Проект активно
+развивается: новые возможности добавляются постоянно. Android-клиент при этом —
+не страшный служебный агент, а очень красивое и удобное приложение для
+ежедневного использования.
 
-murmur делает ваш телефон и ноутбуки одной **зашифрованной семьёй**. Уведомления,
-на которые можно ответить с десктопа, один общий буфер обмена, телефон как
-нативный системный медиаплеер — со сквозным шифрованием через zero-knowledge
-релей, который вы хостите сами, или через чистую LAN-семью вообще без сервера.
-
-Если вы устали от KDE Connect, который умирает, как только устройства покидают
-одну LAN, от Apple Continuity, требующего железо Apple с обоих концов — вы не
-одни, и murmur это решение. Релей, на который вы его направите, не может
-прочесть ни байта из того, что через него проходит; а для LAN-семьи не нужен
-даже он. Не каждому проекту нужен слой device-continuity, но взгляните, что
-предлагает murmur.
-
-#### Ключевые возможности:
-
-* **Уведомления в обе стороны**. Попапы телефона появляются на ноутбуке как
-  нативные freedesktop-уведомления с inline-ответами; закрытие где угодно —
-  включая сам телефон — закрывает везде.
-* **Телефон — настоящий медиаплеер**. `org.mpris.MediaPlayer2` на системной
-  шине: медиаклавиши, `playerctl`, виджеты waybar/swaync работают без
-  модификаций.
-* **Один буфер обмена**. Настоящие события выделения, не поллинг; текст, URI,
-  изображения. Парольные клипы с меткой KeePassXC не покидают машину.
-* **Остров в waybar**. Статус синхронизации, направление буфера и плавающий
-  плеер-попап, позиционирующийся по accessibility-дереву бара.
-* **Zero-knowledge транспорт**. XChaCha20-Poly1305 ключом семьи, который релей
-  никогда не видит; пэйринг верифицируется шестизначным SAS против MITM.
-* **Serverless-вариант**. Чистая LAN-семья: UDP-биконы, прямой TCP, ничто не
-  покидает подсеть.
-* **Failover по дизайну**. Прямые LAN-линки соревнуются с релейной копией
-  каждого фрейма; multi-hop mesh перезванивается через мигание Wi-Fi, смену
-  DHCP и смерть транзитных узлов.
-
-Машинерия корректности за всем этим — в [docs/architecture.md](docs/architecture.md).
-
-### Быстрый старт
+## Быстрый старт
 
 Всё ставится из релизных бинарей — тулчейны не нужны.
 
-1. **Релей** — любая ваша Linux-машина (или пропустите совсем для serverless LAN-семьи):
+> **Serverless?** Если все устройства живут в одной LAN, первый шаг не нужен —
+> начинайте сразу с ноутбука.
 
-```shell
-curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-server.sh | sudo sh
-# ==> bootstrap code: T45K-TP6D   — одноразовый, пока семья пуста
-```
+1. **Relay — необязателен.** Нужен только для связи вне одной LAN:
 
-Направьте TLS reverse proxy на `127.0.0.1:8770`.
+   ```shell
+   curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-server.sh | sudo sh
+   ```
 
-2. **Ноутбук** — ваш пользователь, без рута:
+   Направьте TLS reverse proxy на `127.0.0.1:8770`.
 
-```shell
-curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-client.sh | sh
-```
+2. **Ноутбук** — под вашим обычным пользователем, без root:
 
-Инсталлер интерактивно проведёт пэйринг. Затем:
+   ```shell
+   curl -fsSL https://raw.githubusercontent.com/koloideal/murmur/main/install-client.sh | sh
+   ```
 
-```shell
-systemctl --user start murmurd && murmurd doctor
-```
+   Инсталлер интерактивно проведёт пейринг. Затем:
+
+   ```shell
+   systemctl --user start murmurd && murmurd doctor
+   ```
 
 3. **Телефон** — возьмите `murmur-android.apk` из
-[Releases](https://github.com/koloideal/murmur/releases) (совместимо с Obtainium),
-выполните `murmurctl invite` на ноутбуке, отсканируйте QR —
-визуальный гайд: [docs/pairing.md](docs/pairing.md).
+   [Releases](https://github.com/koloideal/murmur/releases) (совместимо с Obtainium),
+   выполните `murmurctl invite` на ноутбуке и отсканируйте QR. Визуальный гайд по
+   пейрингу: [docs/pairing.md](docs/pairing.md).
 
 Обновление — это повторный запуск того же инсталлера.
 
-> **Фаерволы:** ноутбуку нужны UDP `17893` (биконы) и TCP `17894`/`17895`
-> (линки, пэйринг) для LAN fast path — nftables/ufw с `policy drop` молча их
-> съедает. См. [docs/murmurd.md](docs/murmurd.md#firewall).
+> **Фаервол:** ноутбуку нужны UDP `17893` для обнаружения и TCP
+> `17894`/`17895` для соединений и пейринга — nftables/ufw с `policy drop`
+> молча их съедает. См. [docs/murmurd.md](docs/murmurd.md#firewall).
 
-### Где работает
+murmur не эмулирует десктопные интерфейсы, а использует их напрямую:
+freedesktop notifications для уведомлений, MPRIS2 для медиа, selection events
+для буфера обмена и systemd user units для запуска демона. Поэтому медиаклавиши,
+`playerctl`, waybar и swaync не отличают телефон от локального плеера. Поверх
+этого есть waybar island — живой индикатор связи и floating player рядом с баром.
 
-* **Любой wlroots-композитор или KDE Plasma** — полная поддержка буфера и
-  presence. В GNOME нет ни одного протокола: буфер и idle-детект молчат, всё
-  остальное работает. `murmurd doctor` точно скажет, что exposes ваша сессия.
-* **Остров — Hyprland-first** — waybar/swaync портируемы, но позиционирование
-  попапа и hover-хоткеи говорят на `hyprctl`.
-* **VPN на телефоне ломает LAN-доступность** — исключите murmur в per-app
-  настройках VPN-приложения, иначе пэйринг и fast path уйдут в релей.
-* **LAN-discovery — только IPv4 broadcast** — кросс-VLAN пиры требуют
-  `murmurctl dial <ip>` или релей.
-* **Live-only, ограниченно** — никаких офлайн-очередей и истории: фрейм
-  доставляется сейчас или никогда. Пейлоады ограничены 4 МиБ.
+Сетевая модель тоже не строится вокруг одного пути. Прямые LAN links и relay
+работают одновременно, дубликаты и echo отфильтровываются протоколом, а разрывы
+Wi-Fi или смена адреса не требуют ручного переподключения.
+
+## Документация
+
+| Хочу… | Куда смотреть |
+|---|---|
+| Быстро поставить и спарить телефон | [Пейринг телефона — визуальный гайд](docs/pairing.md) |
+| Понять, как это работает внутри | [Архитектура](docs/architecture.md) |
+| Посмотреть полный дизайн | [Дизайн-док](DESIGN.md) |
+| Поднять и администрировать relay | [murmurs — relay](docs/murmurs.md) |
+| Настроить ноутбук, файрвол или установку без интерактива | [murmurd — демон ноутбука](docs/murmurd.md) |
+| Управлять демоном, устройствами и пейрингом | [murmurctl — CLI](docs/murmurctl.md) |
+| Поставить waybar island | [murmurt — island](docs/murmurt.md) |
+| Перейти в английскую версию README | [README.md](README.md) |
+
+## Где работает
+
+* **wlroots-композиторы и KDE Plasma** — полная поддержка буфера обмена и
+  presence. В GNOME нужных протоколов нет: clipboard и idle detection будут
+  недоступны, остальное работает. `murmurd doctor` точно покажет, что умеет
+  ваша сессия.
+* **Waybar island — Hyprland-first.** Сами waybar/swaync портируемы, но
+  позиционирование popup и hover-хоткеи говорят через `hyprctl`.
+* **VPN на телефоне может сломать связность в LAN.** Исключите murmur в
+  per-app настройках VPN-приложения, иначе пейринг и LAN fast path уйдут через relay.
+* **Обнаружение в LAN работает через IPv4 broadcast.** Для пиров из другого
+  VLAN используйте `murmurctl dial <ip>` или relay.
+* **Live-only.** Нет офлайн-очередей и истории: фрейм доставляется сейчас или
+  никогда. Полезная нагрузка ограничена 4 МиБ.
+
+## Сравнение с альтернативами
+
+| Если вам нужно… | Лучший выбор |
+|---|---|
+| Максимум функций в одной LAN: SMS, файлы, remote input, команды | KDE Connect / GSConnect |
+| Android + Linux вне одной LAN, без чужого облака | murmur |
+| Zero-knowledge relay под своим контролем | murmur |
+| Чистая serverless LAN-семья | murmur или KDE Connect |
+| Apple-only continuity | Apple Continuity |
+| Android + Windows | Microsoft Phone Link |
+
+murmur не конкурирует с KDE Connect по количеству галочек. Это более узкий
+инструмент: общий clipboard, двусторонние уведомления, нативное медиа и живой
+encrypted transport между Android и Linux. Зато внутри этого контура он делает
+то, чего не делают LAN-only решения: продолжает работать после выхода из одной
+подсети и не требует доверия к посреднику.
 
 ---
 
