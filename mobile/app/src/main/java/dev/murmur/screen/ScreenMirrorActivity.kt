@@ -21,6 +21,17 @@ class ScreenMirrorActivity : ComponentActivity() {
                     .putExtra(EXTRA_DATA, result.data)
                 ContextCompat.startForegroundService(this, svc)
             }
+            // Remote control rides the same consent moment: mirroring
+            // without input is half the product, and the user should not
+            // discover the missing accessibility grant later through
+            // dead taps. Android grants it only in system settings —
+            // the most we can do is land the user exactly there.
+            if (!ScreenControlService.enabled(this)) {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
             finish()
         }
 

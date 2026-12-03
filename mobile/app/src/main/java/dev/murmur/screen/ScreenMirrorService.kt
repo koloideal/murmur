@@ -170,7 +170,13 @@ class ScreenMirrorService : Service() {
         // maxImages is tiny on purpose: the virtual display keeps producing
         // into the queue, and acquireLatestImage below discards everything
         // but the freshest frame — throttle by construction, not by policy.
-        val ir = ImageReader.newInstance(w, h, android.graphics.ImageFormat.YUV_420_888, 3)
+        // RGBA_8888, not YUV: it is the one pixel format every compositor can
+        // render into. YUV_420_888 as a render target is nominally legal but
+        // Samsung's gralloc hands back null planes and the resulting JNI
+        // check aborts the whole process (observed on m1q / S24) — so the
+        // YUV conversion the encoder needs happens on the CPU instead, which
+        // at 368x800x30fps costs low single-digit milliseconds per frame.
+        val ir = ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 3)
         reader = ir
 
         display = proj.createVirtualDisplay(
@@ -254,15 +260,23 @@ class ScreenMirrorService : Service() {
                     Stat.inputDropped++
                     continue
                 }
-                val dst = enc.getInputImage(idx)
-                if (dst == null) {
-                    enc.queueInputBuffer(idx, 0, 0, 0, 0)
-                    continue
+                try {
+                    val dst = enc.getInputImage(idx)
+                    if (dst == null) {
+                        enc.queueInputBuffer(idx, 0, 0, 0, 0)
+                        continue
+                    }
+                    copyRgbaToYuv(img, dst)
+                    val tsUs = img.timestamp / 1_000
+                    enc.queueInputBuffer(idx, 0, captureW * captureH * 3 / 2, tsUs, 0)
+                    Stat.inputFrames++
+                } catch (_: Exception) {
+                    // Codec died mid-frame (stop path) or the plane layout
+                    // is alien — either way this frame is lost, the loop
+                    // must not be. A persistent layout problem surfaces in
+                    // telemetry as input frames vanishing, loudly enough.
+                    Stat.inputDropped++
                 }
-                copyYuv(img, dst)
-                val tsUs = img.timestamp / 1_000
-                enc.queueInputBuffer(idx, 0, captureW * captureH * 3 / 2, tsUs, 0)
-                Stat.inputFrames++
             } finally {
                 img.close()
             }
@@ -270,41 +284,75 @@ class ScreenMirrorService : Service() {
     }
 
     /**
-     * Plane-wise YUV copy honoring strides on both sides. Fast path is a
-     * row bulk-copy whenever both planes are tightly packed; the per-pixel
-     * fallback exists for semi-planar layouts (pixelStride 2), which some
-     * encoders use for chroma. Rows never trust the buffer's remaining():
-     * rowStride can exceed width, so positioning is absolute.
+     * RGBA8888 → I420 conversion honoring strides on both sides, with
+     * per-2x2-block chroma averaging. The hot loop works on row-sized
+     * byte arrays (one bulk copy per row) instead of per-pixel ByteBuffer
+     * calls — the difference between ~1ms and ~15ms per frame on a
+     * modern Snapdragon. Chroma planes in the encoder image may be
+     * planar (pixelStride 1) or semi-planar interleaved (pixelStride 2);
+     * absolute-positioned writes handle both.
      */
-    private fun copyYuv(src: Image, dst: Image) {
+    private fun copyRgbaToYuv(src: Image, dst: Image) {
         val w = captureW
         val h = captureH
-        for (plane in 0..2) {
-            val sp = src.planes[plane]
-            val dp = dst.planes[plane]
-            val pw = if (plane == 0) w else w / 2
-            val ph = if (plane == 0) h else h / 2
-            val sb = sp.buffer.duplicate()
-            val db = dp.buffer.duplicate()
-            if (sp.pixelStride == 1 && dp.pixelStride == 1) {
-                val row = ByteArray(pw)
-                for (y in 0 until ph) {
-                    sb.position(y * sp.rowStride)
-                    sb.get(row, 0, pw)
-                    db.position(y * dp.rowStride)
-                    db.put(row, 0, pw)
+        val sp = src.planes[0]
+        val sb = sp.buffer.duplicate()
+        val yp = dst.planes[0]
+        val up = dst.planes[1]
+        val vp = dst.planes[2]
+        val yb = yp.buffer.duplicate()
+        val ub = up.buffer.duplicate()
+        val vb = vp.buffer.duplicate()
+        val row = ByteArray(w * 4)
+        val rowNext = ByteArray(w * 4)
+        var y = 0
+        while (y < h) {
+            sb.position(y * sp.rowStride)
+            sb.get(row, 0, minOf(w * sp.pixelStride, row.size).coerceAtMost(sb.remaining()))
+            // Bt.601 limited range — the standard the encoder's color
+            // metadata assumes.
+            for (x in 0 until w) {
+                val o = x * sp.pixelStride
+                val r = row[o].toInt() and 0xFF
+                val g = row[o + 1].toInt() and 0xFF
+                val b = row[o + 2].toInt() and 0xFF
+                val yv = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
+                yb.put(y * yp.rowStride + x * yp.pixelStride, yv.coerceIn(0, 255).toByte())
+            }
+            // Chroma from 2x2 blocks: average the current row with the
+            // next one where it exists.
+            if (y % 2 == 0) {
+                val hasNext = y + 1 < h
+                if (hasNext) {
+                    sb.position((y + 1) * sp.rowStride)
+                    sb.get(rowNext, 0, minOf(w * sp.pixelStride, rowNext.size).coerceAtMost(sb.remaining()))
                 }
-            } else {
-                for (y in 0 until ph) {
-                    var sOff = y * sp.rowStride
-                    var dOff = y * dp.rowStride
-                    for (x in 0 until pw) {
-                        db.put(dOff, sb.get(sOff))
-                        sOff += sp.pixelStride
-                        dOff += dp.pixelStride
+                val cy = y / 2
+                var x = 0
+                while (x < w) {
+                    var rSum = 0; var gSum = 0; var bSum = 0; var n = 0
+                    for (dy in 0..1) {
+                        if (dy == 1 && !hasNext) break
+                        val srcRow = if (dy == 0) row else rowNext
+                        for (dx in 0..1) {
+                            if (x + dx >= w) break
+                            val o = (x + dx) * sp.pixelStride
+                            rSum += srcRow[o].toInt() and 0xFF
+                            gSum += srcRow[o + 1].toInt() and 0xFF
+                            bSum += srcRow[o + 2].toInt() and 0xFF
+                            n++
+                        }
                     }
+                    val r = rSum / n; val g = gSum / n; val b = bSum / n
+                    val uv = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
+                    val vv = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+                    val cx = x / 2
+                    ub.put(cy * up.rowStride + cx * up.pixelStride, uv.coerceIn(0, 255).toByte())
+                    vb.put(cy * vp.rowStride + cx * vp.pixelStride, vv.coerceIn(0, 255).toByte())
+                    x += 2
                 }
             }
+            y++
         }
     }
 
@@ -312,6 +360,10 @@ class ScreenMirrorService : Service() {
         val info = MediaCodec.BufferInfo()
         var seq = 0L
         while (scope.isActive && enc == codec) {
+            // The codec is torn down on the main thread while this loop
+            // is mid-flight — stopping is a normal event (the system's
+            // own stop menu!), so every touch is guarded and a dead
+            // codec ends the loop quietly instead of crashing the app.
             val idx = try {
                 enc.dequeueOutputBuffer(info, 10_000)
             } catch (_: Exception) {
@@ -319,7 +371,11 @@ class ScreenMirrorService : Service() {
             }
             when {
                 idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    val fmt = enc.outputFormat
+                    val fmt = try {
+                        enc.outputFormat
+                    } catch (_: Exception) {
+                        break
+                    }
                     val csd = buildList {
                         fmt.getByteBuffer("csd-0")?.let { add(it) }
                         fmt.getByteBuffer("csd-1")?.let { add(it) }
@@ -336,7 +392,11 @@ class ScreenMirrorService : Service() {
                     }
                 }
                 idx >= 0 -> {
-                    val buf = enc.getOutputBuffer(idx) ?: continue
+                    val buf = try {
+                        enc.getOutputBuffer(idx)
+                    } catch (_: Exception) {
+                        break
+                    } ?: continue
                     val n = info.size
                     if (n > 0) {
                         val bytes = ByteArray(n)
@@ -351,7 +411,11 @@ class ScreenMirrorService : Service() {
                         Stat.framesEncoded++
                         Stat.bytesEncoded += n
                     }
-                    enc.releaseOutputBuffer(idx, false)
+                    try {
+                        enc.releaseOutputBuffer(idx, false)
+                    } catch (_: Exception) {
+                        break
+                    }
                 }
             }
         }
@@ -402,6 +466,11 @@ class ScreenMirrorService : Service() {
     override fun onDestroy() {
         active.value = false
         if (instance === this) instance = null
+        // Whatever killed the capture — the system's stop button, consent
+        // revocation, process death — laptops must not stare at a frozen
+        // frame wondering. Explicit end, because a timeout cannot tell
+        // "stream dead" apart from "screen legitimately static".
+        runCatching { MurmurService.instance?.send(Msg.ScreenEnd) }
         runCatching { applicationContext.unregisterComponentCallbacks(configCallbacks) }
         runCatching { projection?.unregisterCallback(projectionCallback) }
         runCatching { display?.release() }

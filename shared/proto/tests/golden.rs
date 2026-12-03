@@ -55,6 +55,7 @@ fn samples() -> Vec<Message> {
         Message::ScreenStop,
         Message::ScreenKeyframeRequest,
         Message::ScreenUdpEndpoint { udp_port: 17896 },
+        Message::ScreenEnd,
         Message::ScreenCommand { op: ScreenOp::Tap { x: 0.5, y: 0.25 } },
         Message::ScreenCommand { op: ScreenOp::Swipe { x1: 0.1, y1: 0.9, x2: 0.1, y2: 0.2, duration_ms: 250 } },
         Message::ScreenCommand { op: ScreenOp::Text { text: "hello".into() } },

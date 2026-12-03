@@ -228,6 +228,14 @@ pub enum Message {
     /// and an unwatched capture is pure battery and privacy cost.
     ScreenStop,
 
+    /// Phone → laptops: the capture ended — user stopped it from the
+    /// system menu, consent was revoked, the projection died. Viewers
+    /// drop back to their pre-stream state instead of showing a frozen
+    /// frame forever; a timeout can't tell "stream dead" from "screen
+    /// static" because the encoder rightfully produces nothing when
+    /// nothing changes.
+    ScreenEnd,
+
     /// Laptop → phone: "my UDP media socket listens here". The phone
     /// mirrors onto this endpoint whenever a direct route exists —
     /// lossy, unordered, exactly what live video wants — while control
@@ -299,6 +307,7 @@ impl Message {
             Message::ScreenFrame { .. } => "screen_frame",
             Message::ScreenKeyframeRequest => "screen_keyframe_request",
             Message::ScreenUdpEndpoint { .. } => "screen_udp_endpoint",
+            Message::ScreenEnd => "screen_end",
             Message::ScreenCommand { .. } => "screen_command",
             Message::ScreenRequest => "screen_request",
             Message::ScreenStop => "screen_stop",

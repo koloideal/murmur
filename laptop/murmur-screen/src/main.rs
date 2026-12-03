@@ -177,6 +177,9 @@ fn main() -> anyhow::Result<()> {
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
 
     let geometry = Arc::new(Mutex::new(Geometry::default()));
+    // Phone said "capture ended" — the ui drops back to the start
+    // screen instead of freezing on the last decoded frame.
+    let stream_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (frame_tx, frame_rx) = mpsc::channel::<FrameImage>();
     // Render-queue depth shared as a counter — std channels expose no
     // len(), and the decode loop needs it for pre-conversion drops.
@@ -199,6 +202,7 @@ fn main() -> anyhow::Result<()> {
     let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
     {
         let geometry = geometry.clone();
+        let stream_end = stream_end.clone();
         std::thread::spawn(move || {
             // Length-prefixed framing, demux by magic: binary media is
             // the hot path and never touches a JSON parser; control
@@ -224,13 +228,19 @@ fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) else { continue };
-                if v["type"].as_str().unwrap_or("") == "state" {
-                    *geometry.lock().unwrap() = Geometry {
-                        display_w: v["display_w"].as_u64().unwrap_or(0) as u32,
-                        display_h: v["display_h"].as_u64().unwrap_or(0) as u32,
-                        capture_w: v["capture_w"].as_u64().unwrap_or(0) as u32,
-                        capture_h: v["capture_h"].as_u64().unwrap_or(0) as u32,
-                    };
+                match v["type"].as_str().unwrap_or("") {
+                    "state" => {
+                        *geometry.lock().unwrap() = Geometry {
+                            display_w: v["display_w"].as_u64().unwrap_or(0) as u32,
+                            display_h: v["display_h"].as_u64().unwrap_or(0) as u32,
+                            capture_w: v["capture_w"].as_u64().unwrap_or(0) as u32,
+                            capture_h: v["capture_h"].as_u64().unwrap_or(0) as u32,
+                        };
+                    }
+                    "end" => {
+                        stream_end.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
             }
         });
@@ -439,6 +449,7 @@ fn main() -> anyhow::Result<()> {
                 frame_rx,
                 pool_tx,
                 render_depth,
+                stream_end,
                 writer,
                 geometry,
                 texture: None,
@@ -472,6 +483,7 @@ struct ScreenApp {
     frame_rx: mpsc::Receiver<FrameImage>,
     pool_tx: mpsc::Sender<Vec<u8>>,
     render_depth: Arc<std::sync::atomic::AtomicUsize>,
+    stream_end: Arc<std::sync::atomic::AtomicBool>,
     writer: Arc<Mutex<UnixStream>>,
     geometry: Arc<Mutex<Geometry>>,
     texture: Option<egui::TextureHandle>,
@@ -495,6 +507,13 @@ struct ScreenApp {
 
 impl ScreenApp {
     fn drain_frames(&mut self, ctx: &egui::Context) {
+        if self.stream_end.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            // Stream died on the phone: drop the frozen picture and
+            // fall back to the start screen — the user reads this as
+            // "mirroring is off", which is exactly true.
+            self.texture = None;
+            self.frame_size = (0, 0);
+        }
         let mut latest = None;
         while let Ok(frame) = self.frame_rx.try_recv() {
             self.render_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -593,19 +612,25 @@ impl ScreenApp {
 
 impl eframe::App for ScreenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Ctrl+Q — same as closing the window: the mirror stops.
+        // Ctrl+Q / Escape — the deliberate "I'm done": the mirror STOPS
+        // and the process dies on the spot. Not a graceful viewport
+        // close — a deliberate kill, so nothing can resurrect the
+        // window or leave the stream half-running.
         let close_key = ctx.input(|i| {
             (i.key_pressed(egui::Key::Q) && i.modifiers.ctrl)
                 || (i.key_pressed(egui::Key::Escape) && !self.text_focused)
         });
         if close_key {
             self.send_stop();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            std::process::exit(0);
         }
-        // The compositor's own close (win+q, the X button) lands here:
-        // the frame still runs, so the stop line goes out in time.
+        // The compositor's close (super+q, the X button) is only "hide
+        // the window" — the mirror keeps flowing, the daemon's GOP
+        // cache stays warm, and the island widget brings a live window
+        // back in one frame. The process exiting IS the hide: the
+        // viewer is stateless, everything stream-shaped lives in murmurd.
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.send_stop();
+            std::process::exit(0);
         }
         // Size the window like the phone once geometry is known —
         // tall and narrow, not a random landscape rectangle.

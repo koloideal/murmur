@@ -259,6 +259,12 @@ sealed class Msg {
     @SerialName("screen_udp_endpoint")
     data class ScreenUdpEndpoint(val udp_port: Int) : Msg()
 
+    /** Phone → laptops: the capture ended — viewers drop back to the
+     *  pre-stream state instead of freezing on the last frame. */
+    @Serializable
+    @SerialName("screen_end")
+    object ScreenEnd : Msg()
+
     /** Rust `ScreenCommand { #[serde(flatten)] op: ScreenOp }` — flat
      *  fields, exactly like MediaCommand. */
     @Serializable

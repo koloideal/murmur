@@ -129,6 +129,9 @@
     "udp_port": 17896
   },
   {
+    "t": "screen_end"
+  },
+  {
     "op": "tap",
     "t": "screen_command",
     "x": 0.5,

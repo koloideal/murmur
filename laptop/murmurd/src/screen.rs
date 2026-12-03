@@ -154,7 +154,7 @@ impl Bus {
 }
 
 pub fn feature() -> Feature {
-    Feature::new("screen", &["screen_state", "screen_frame"], |ctx| Box::pin(run(ctx)))
+    Feature::new("screen", &["screen_state", "screen_frame", "screen_end"], |ctx| Box::pin(run(ctx)))
         .with_status(|_| json!({"socket": sock_path(), "streaming": streaming()}))
 }
 
@@ -289,6 +289,20 @@ fn handle_wire(bus: &Arc<Bus>, shared: &Arc<Shared>, from: DeviceId, msg: &Messa
                 "capture_w": capture_w,
                 "capture_h": capture_h,
             }).to_string().into_bytes());
+        }
+        Message::ScreenEnd => {
+            // The capture died on the phone — viewers drop to their
+            // pre-stream state instead of freezing on the last frame.
+            // Clear the GOP cache too: replaying a dead stream's tail
+            // to the next viewer would resurrect the zombie.
+            {
+                let mut inner = bus.inner.lock().unwrap();
+                inner.frames.clear();
+                inner.config = None;
+                inner.phone = None;
+            }
+            LAST_FRAME_TS.store(0, Ordering::Relaxed);
+            bus.send_viewer(br#"{"type":"end"}"#.to_vec());
         }
         Message::ScreenFrame { seq, key, config, ts, data_b64 } => {
             LAST_FRAME_TS.store(
