@@ -380,7 +380,15 @@ fn main() -> anyhow::Result<()> {
             // declare loss — the FIR resyncs the chain in one frame.
             let depth = wire_depth.load(std::sync::atomic::Ordering::Relaxed);
             if depth > 30 {
+                // Drain, but keep the chain intact: find the NEWEST
+                // keyframe in the queue and hold onto every frame after
+                // it — K, K+1, ..., N is a valid contiguous chain, and
+                // decoding the burst at full speed catches us up to live
+                // with zero wire traffic. Dropping the post-key P-frames
+                // would break the very chain the jump was meant to save
+                // and force a pointless FIR round-trip.
                 let mut newest_key: Option<MediaFrame> = None;
+                let mut tail: Vec<MediaFrame> = Vec::new();
                 while let Ok(queued) = wire_rx.try_recv() {
                     wire_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     if queued.config {
@@ -390,17 +398,37 @@ fn main() -> anyhow::Result<()> {
                         // jump to. Feed it through, it costs microseconds.
                         let _ = decoder.decode(&queued.payload);
                     } else if queued.key {
+                        tail.clear();
                         newest_key = Some(queued);
+                    } else if newest_key.is_some() {
+                        tail.push(queued);
                     }
                 }
                 pending.clear();
                 match newest_key {
-                    // Chain intact from this keyframe onward — decode it
-                    // and keep going. No FIR needed: nothing was lost
-                    // on the wire, the debt was local queueing.
+                    // Chain intact from this keyframe onward — decode
+                    // the burst. No FIR: nothing was lost on the wire,
+                    // the debt was local queueing.
                     Some(kf) => {
                         expect_seq = Some(kf.seq.wrapping_add(1));
                         emit!(kf);
+                        // The tail is contiguous only if the wire lost
+                        // nothing inside it — a seq gap mid-tail means
+                        // the reference chain is broken past that point
+                        // and everything after is undecodable garbage.
+                        // Emit until the first gap, then the normal loop
+                        // loss-detection takes over for the rest.
+                        let mut expect = expect_seq.unwrap();
+                        for nf in tail {
+                            if nf.seq != expect {
+                                expect_seq = Some(expect);
+                                declare_loss!();
+                                break;
+                            }
+                            expect = nf.seq.wrapping_add(1);
+                            emit!(nf);
+                        }
+                        expect_seq = Some(expect);
                     }
                     // No keyframe queued at all — the chain ahead is
                     // unusable without one. Declare loss: FIR resyncs.
