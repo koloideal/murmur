@@ -180,6 +180,12 @@ fn main() -> anyhow::Result<()> {
     // Phone said "capture ended" — the ui drops back to the start
     // screen instead of freezing on the last decoded frame.
     let stream_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The decode thread needs to wake the ui the moment a frame lands —
+    // otherwise a frame arriving right after a repaint waits out the
+    // whole 16ms repaint tick of pure latency. egui::Context is created
+    // inside run_native, so the first update() hands a clone back here.
+    let ui_wake: Arc<std::sync::Mutex<Option<egui::Context>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let (frame_tx, frame_rx) = mpsc::channel::<FrameImage>();
     // Render-queue depth shared as a counter — std channels expose no
     // len(), and the decode loop needs it for pre-conversion drops.
@@ -248,6 +254,7 @@ fn main() -> anyhow::Result<()> {
     {
         let render_depth = render_depth.clone();
         let fir_writer = writer.clone();
+        let ui_wake = ui_wake.clone();
         std::thread::spawn(move || {
         let mut decoder = match Decoder::new() {
             Ok(d) => d,
@@ -299,6 +306,9 @@ fn main() -> anyhow::Result<()> {
                         let img = FrameImage { width: w, height: h, rgba: buf, ts: f.ts };
                         if frame_tx.send(img).is_ok() {
                             render_depth.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(ctx) = ui_wake.lock().unwrap().as_ref() {
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 }
@@ -450,12 +460,15 @@ fn main() -> anyhow::Result<()> {
                 pool_tx,
                 render_depth,
                 stream_end,
+                ui_wake: ui_wake.clone(),
                 writer,
                 geometry,
                 texture: None,
                 frame_size: (0, 0),
                 text: String::new(),
                 drag_start: None,
+                scroll_acc: 0.0,
+                scroll_acc_x: 0.0,
                 stop_sent: false,
         text_focused: false,
                 sized: false,
@@ -484,12 +497,18 @@ struct ScreenApp {
     pool_tx: mpsc::Sender<Vec<u8>>,
     render_depth: Arc<std::sync::atomic::AtomicUsize>,
     stream_end: Arc<std::sync::atomic::AtomicBool>,
+    ui_wake: Arc<std::sync::Mutex<Option<egui::Context>>>,
     writer: Arc<Mutex<UnixStream>>,
     geometry: Arc<Mutex<Geometry>>,
     texture: Option<egui::TextureHandle>,
     frame_size: (usize, usize),
     text: String,
     drag_start: Option<(egui::Pos2, Instant)>,
+    // Touchpad scroll accumulates in normalized phone-screen units until
+    // it is worth one gesture — a swipe per pixel event would flood the
+    // input channel, and the accessibility dispatcher coalesces worse.
+    scroll_acc: f32,
+    scroll_acc_x: f32,
     stop_sent: bool,
     /// Text field focus from the previous frame — Escape must not close
     /// the window out from under someone typing.
@@ -612,6 +631,12 @@ impl ScreenApp {
 
 impl eframe::App for ScreenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        {
+            let mut w = self.ui_wake.lock().unwrap();
+            if w.is_none() {
+                *w = Some(ctx.clone());
+            }
+        }
         // Ctrl+Q / Escape — the deliberate "I'm done": the mirror STOPS
         // and the process dies on the spot. Not a graceful viewport
         // close — a deliberate kill, so nothing can resurrect the
@@ -834,6 +859,65 @@ impl eframe::App for ScreenApp {
                         "x2": x2,
                         "y2": y2,
                         "duration_ms": duration,
+                    }));
+                }
+            }
+            // Two-finger touchpad scroll → phone scrolling. egui hands us
+            // smooth pixel deltas; a phone only understands gestures, so
+            // deltas accumulate until they are worth one honest swipe.
+            // Both axes are anchored where the cursor actually is: a
+            // scroll over a list scrolls THAT list, and horizontal
+            // swipes start at the screen edge — Android's back gesture
+            // only fires from the edge zone, which is exactly what makes
+            // two-finger horizontal flicks leave apps.
+            if response.hovered() {
+                let d = ctx.input(|i| i.smooth_scroll_delta);
+                if rect.height() > 0.0 && rect.width() > 0.0 {
+                    self.scroll_acc += d.y / rect.height() * 1.5;
+                    self.scroll_acc_x += d.x / rect.width() * 1.5;
+                }
+                let anchor = response.hover_pos()
+                    .map(|p| self.to_phone_norm(p, rect));
+                const CHUNK: f32 = 0.18;
+                while self.scroll_acc.abs() >= CHUNK {
+                    let dir = self.scroll_acc.signum();
+                    self.scroll_acc -= dir * CHUNK;
+                    let (ax, ay) = anchor.unwrap_or((0.5, 0.5));
+                    // Positive scroll (up) is a finger moving up the
+                    // screen: the swipe ends above where it began. The
+                    // travel is centered on the cursor, clamped inside.
+                    let len = 0.24f32;
+                    let mid = ay.clamp(len / 2.0 + 0.02, 1.0 - len / 2.0 - 0.02);
+                    let (y1, y2) = if dir > 0.0 {
+                        (mid + len / 2.0, mid - len / 2.0)
+                    } else {
+                        (mid - len / 2.0, mid + len / 2.0)
+                    };
+                    self.send(json!({
+                        "type": "swipe",
+                        "x1": ax,
+                        "y1": y1,
+                        "x2": ax,
+                        "y2": y2,
+                        "duration_ms": 120,
+                    }));
+                }
+                while self.scroll_acc_x.abs() >= CHUNK {
+                    let dir = self.scroll_acc_x.signum();
+                    self.scroll_acc_x -= dir * CHUNK;
+                    let (_ax, ay) = anchor.unwrap_or((0.5, 0.5));
+                    // Edge-anchored: a rightward scroll begins at the
+                    // LEFT edge and travels inward — Android reads that
+                    // as the back gesture, which is what leaving apps
+                    // with a horizontal flick means.
+                    let (x1, x2) = if dir > 0.0 { (0.01, 0.45) } else { (0.99, 0.55) };
+                    self.send(json!({
+                        "type": "swipe",
+                        "x1": x1,
+                        "y1": ay,
+                        "x2": x2,
+                        "y2": ay,
+                        "duration_ms": 120,
                     }));
                 }
             }

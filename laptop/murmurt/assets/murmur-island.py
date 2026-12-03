@@ -505,9 +505,8 @@ def clip_live():
 
 # --- screen ------------------------------------------------------------------
 # "mirror" — a word, like the rest of the island (no glyph lottery).
-# Always visible while the daemon is reachable: the entry point into
-# the feature must not vanish exactly when you want to start it —
-# the phone being offline is information, not a reason to hide.
+# Visible only while murmur itself is online — the entry point into
+# a feature whose control channel is dead would be noise on the bar.
 # Dim fg while idle, breathing accent while a mirror streams.
 # Click opens the viewer; the start button lives inside it.
 
@@ -552,7 +551,10 @@ def screen_live():
     while True:
         now = time.time()
         st = murmur_state()
-        if st is None:
+        # Hidden whenever murmur itself is offline — a widget that only
+        # mirrors the island's own dead state is noise, and the viewer's
+        # start path makes no sense without a live daemon anyway.
+        if st is None or not st["online"]:
             print(json.dumps({"text": "", "class": "hidden", "tooltip": ""},
                              ensure_ascii=False), flush=True)
             time.sleep(1.0)

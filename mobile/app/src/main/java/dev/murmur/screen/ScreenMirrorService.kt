@@ -231,67 +231,78 @@ class ScreenMirrorService : Service() {
      * produces between ticks dies here, before encoding — the only place
      * in the pipeline where frame drops are legal.
      */
+    /**
+     * Encode input, event-driven: the listener fires the moment the
+     * compositor hands a frame to the reader, so a frame enters the
+     * encoder within microseconds of its birth instead of waiting out a
+     * fixed cadence tick (up to a full interval of pure latency). The
+     * display itself is the pacer — it produces at 60Hz, never faster —
+     * and if the encoder ever falls behind, backpressure drops frames
+     * HERE, before the reference chain exists, the one place dropping
+     * is legal. acquireLatestImage keeps only the freshest frame, so a
+     * slow encoder can never build a latency-carrying backlog.
+     */
     private fun inputLoop(enc: MediaCodec, ir: ImageReader) {
-        val intervalNs = 1_000_000_000L / FPS
-        var nextDue = System.nanoTime()
-        while (scope.isActive && enc == codec) {
-            val now = System.nanoTime()
-            val waitNs = nextDue - now
-            if (waitNs > 1_000_000L) {
-                Thread.sleep(waitNs / 1_000_000L)
-            }
-            // Fixed cadence without drift; if a tick overran, resync
-            // rather than bursting to "catch up" — bursts defeat the throttle.
-            nextDue += intervalNs
-            if (nextDue < System.nanoTime() - intervalNs) {
-                nextDue = System.nanoTime() + intervalNs
-            }
-            val img = ir.acquireLatestImage() ?: continue
+        val thread = android.os.HandlerThread("murmur-input").apply { start() }
+        val handler = android.os.Handler(thread.looper)
+        ir.setOnImageAvailableListener({ reader ->
+            if (!scope.isActive || enc != codec) return@setOnImageAvailableListener
+            val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
                 val idx = try {
-                    enc.dequeueInputBuffer(5_000)
+                    enc.dequeueInputBuffer(0)
                 } catch (_: Exception) {
-                    break
+                    -1
                 }
                 if (idx < 0) {
-                    // Encoder input full — the frame dies unencoded,
-                    // which is correct: backpressure before the reference
-                    // chain exists is free, after it is corruption.
+                    // Encoder busy or dead — the frame dies unencoded.
                     Stat.inputDropped++
-                    continue
+                    return@setOnImageAvailableListener
                 }
                 try {
                     val dst = enc.getInputImage(idx)
                     if (dst == null) {
                         enc.queueInputBuffer(idx, 0, 0, 0, 0)
-                        continue
+                        return@setOnImageAvailableListener
                     }
+                    val cv0 = System.nanoTime()
                     copyRgbaToYuv(img, dst)
+                    Stat.convertNanos += System.nanoTime() - cv0
                     val tsUs = img.timestamp / 1_000
                     enc.queueInputBuffer(idx, 0, captureW * captureH * 3 / 2, tsUs, 0)
                     Stat.inputFrames++
                 } catch (_: Exception) {
-                    // Codec died mid-frame (stop path) or the plane layout
-                    // is alien — either way this frame is lost, the loop
-                    // must not be. A persistent layout problem surfaces in
-                    // telemetry as input frames vanishing, loudly enough.
                     Stat.inputDropped++
                 }
             } finally {
                 img.close()
             }
+        }, handler)
+        // The listener does the work on its own thread; this loop only
+        // outlives the capture, then unregisters everything.
+        while (scope.isActive && enc == codec) {
+            Thread.sleep(200)
         }
+        ir.setOnImageAvailableListener(null, null)
+        thread.quitSafely()
     }
 
     /**
-     * RGBA8888 → I420 conversion honoring strides on both sides, with
-     * per-2x2-block chroma averaging. The hot loop works on row-sized
-     * byte arrays (one bulk copy per row) instead of per-pixel ByteBuffer
-     * calls — the difference between ~1ms and ~15ms per frame on a
-     * modern Snapdragon. Chroma planes in the encoder image may be
-     * planar (pixelStride 1) or semi-planar interleaved (pixelStride 2);
-     * absolute-positioned writes handle both.
+     * RGBA8888 → I420 conversion. The cost shape matters more than the
+     * math: per-pixel ByteBuffer.put() calls are hundreds of thousands
+     * of individual bounds-checked calls per frame — so everything is
+     * computed into row arrays and bulk-put per row instead, a couple
+     * of orders of magnitude fewer calls. Bt.601 limited range, chroma
+     * averaged over 2x2 blocks, strides honored on both sides; encoder
+     * chroma planes may be planar or semi-planar (pixelStride 2), which
+     * row assembly handles for free.
      */
+    private var rowA = ByteArray(0)
+    private var rowB = ByteArray(0)
+    private var yRow = ByteArray(0)
+    private var uRow = ByteArray(0)
+    private var vRow = ByteArray(0)
+
     private fun copyRgbaToYuv(src: Image, dst: Image) {
         val w = captureW
         val h = captureH
@@ -303,54 +314,63 @@ class ScreenMirrorService : Service() {
         val yb = yp.buffer.duplicate()
         val ub = up.buffer.duplicate()
         val vb = vp.buffer.duplicate()
-        val row = ByteArray(w * 4)
-        val rowNext = ByteArray(w * 4)
+        if (rowA.size < w * sp.pixelStride) {
+            rowA = ByteArray(w * sp.pixelStride)
+            rowB = ByteArray(w * sp.pixelStride)
+        }
+        if (yRow.size < w * yp.pixelStride) {
+            yRow = ByteArray(w * yp.pixelStride)
+            uRow = ByteArray((w / 2) * up.pixelStride)
+            vRow = ByteArray((w / 2) * vp.pixelStride)
+        }
+        val sps = sp.pixelStride
         var y = 0
         while (y < h) {
             sb.position(y * sp.rowStride)
-            sb.get(row, 0, minOf(w * sp.pixelStride, row.size).coerceAtMost(sb.remaining()))
-            // Bt.601 limited range — the standard the encoder's color
-            // metadata assumes.
+            sb.get(rowA, 0, w * sps)
             for (x in 0 until w) {
-                val o = x * sp.pixelStride
-                val r = row[o].toInt() and 0xFF
-                val g = row[o + 1].toInt() and 0xFF
-                val b = row[o + 2].toInt() and 0xFF
-                val yv = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yb.put(y * yp.rowStride + x * yp.pixelStride, yv.coerceIn(0, 255).toByte())
+                val o = x * sps
+                val r = rowA[o].toInt() and 0xFF
+                val g = rowA[o + 1].toInt() and 0xFF
+                val b = rowA[o + 2].toInt() and 0xFF
+                yRow[x * yp.pixelStride] =
+                    (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).toByte()
             }
-            // Chroma from 2x2 blocks: average the current row with the
-            // next one where it exists.
+            yb.position(y * yp.rowStride)
+            yb.put(yRow, 0, w * yp.pixelStride)
+
             if (y % 2 == 0) {
                 val hasNext = y + 1 < h
                 if (hasNext) {
                     sb.position((y + 1) * sp.rowStride)
-                    sb.get(rowNext, 0, minOf(w * sp.pixelStride, rowNext.size).coerceAtMost(sb.remaining()))
+                    sb.get(rowB, 0, w * sps)
                 }
-                val cy = y / 2
-                var x = 0
-                while (x < w) {
+                val cw = w / 2
+                for (cx in 0 until cw) {
                     var rSum = 0; var gSum = 0; var bSum = 0; var n = 0
                     for (dy in 0..1) {
                         if (dy == 1 && !hasNext) break
-                        val srcRow = if (dy == 0) row else rowNext
+                        val row = if (dy == 0) rowA else rowB
                         for (dx in 0..1) {
-                            if (x + dx >= w) break
-                            val o = (x + dx) * sp.pixelStride
-                            rSum += srcRow[o].toInt() and 0xFF
-                            gSum += srcRow[o + 1].toInt() and 0xFF
-                            bSum += srcRow[o + 2].toInt() and 0xFF
+                            if (cx * 2 + dx >= w) break
+                            val o = (cx * 2 + dx) * sps
+                            rSum += row[o].toInt() and 0xFF
+                            gSum += row[o + 1].toInt() and 0xFF
+                            bSum += row[o + 2].toInt() and 0xFF
                             n++
                         }
                     }
                     val r = rSum / n; val g = gSum / n; val b = bSum / n
-                    val uv = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val vv = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    val cx = x / 2
-                    ub.put(cy * up.rowStride + cx * up.pixelStride, uv.coerceIn(0, 255).toByte())
-                    vb.put(cy * vp.rowStride + cx * vp.pixelStride, vv.coerceIn(0, 255).toByte())
-                    x += 2
+                    uRow[cx * up.pixelStride] =
+                        (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).toByte()
+                    vRow[cx * vp.pixelStride] =
+                        (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).toByte()
                 }
+                val cy = y / 2
+                ub.position(cy * up.rowStride)
+                ub.put(uRow, 0, cw * up.pixelStride)
+                vb.position(cy * vp.rowStride)
+                vb.put(vRow, 0, cw * vp.pixelStride)
             }
             y++
         }
@@ -442,6 +462,7 @@ class ScreenMirrorService : Service() {
         @Volatile var sendCostNanos = 0L
         @Volatile var inputFrames = 0L
         @Volatile var inputDropped = 0L
+        @Volatile var convertNanos = 0L
     }
 
     private fun statLoop() {
@@ -456,9 +477,10 @@ class ScreenMirrorService : Service() {
                 lastFrames = f; lastBytes = b; lastCost = c
                 val perFrameMs = if (df > 0) dc / df / 1_000_000.0 else 0.0
                 val inf = Stat.inputFrames; val ind = Stat.inputDropped
+                val cv = Stat.convertNanos; val cvMs = if (inf > 0) cv / inf / 1_000_000.0 else 0.0
                 android.util.Log.i("murmur-screen",
-                    "phone: encode ${df / 2}fps ${db / 2 / 1024}KB/s send-cost %.1fms/frame in ${inf / 2}fps drop+$ind".format(perFrameMs))
-                Stat.inputFrames = 0; Stat.inputDropped = 0
+                    "phone: encode ${df / 2}fps ${db / 2 / 1024}KB/s send-cost %.1fms/frame convert %.1fms in ${inf / 2}fps drop+$ind".format(perFrameMs, cvMs))
+                Stat.inputFrames = 0; Stat.inputDropped = 0; Stat.convertNanos = 0
             }
         }
     }
@@ -496,7 +518,13 @@ class ScreenMirrorService : Service() {
         // keeps up with a 120Hz display and one drowning in its backlog.
         private const val MAX_EDGE = 800
         private const val BITRATE = 2_500_000
-        private const val FPS = 30
+// 60, not 30: the virtual display itself renders at 60Hz, so any
+        // lower cadence quantizes motion into visible steps — the exact
+        // "not smooth enough" the eye complains about. The wire cost is
+        // modest (P-frames of a mostly-static screen are tiny) and both
+        // the encoder (hardware) and the decoder (measured 2-4ms/frame)
+        // hold this rate with margin.
+        private const val FPS = 60
         private const val I_FRAME_SECONDS = 2
 
         /** Dashboard truth — the card flips on capture start/stop. */
