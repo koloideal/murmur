@@ -780,8 +780,8 @@ impl eframe::App for ScreenApp {
                 let video_h = PHONE_H_MM * px_y;
                 let _ = aspect; // physical size rules, not a fixed height
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                    video_h * aspect + 36.0 + 8.0,
-                    video_h + 64.0 + 29.0,
+                    video_h * aspect,
+                    video_h + 28.0,
                 )));
                 self.sized = true;
             }
@@ -792,20 +792,27 @@ impl eframe::App for ScreenApp {
             .frame(egui::Frame::none().fill(gb::BG0H))
             .show(ctx, |ui| {
             // The wordmark gets its own strip above the device — centred
-            // in the strip both ways, a caption outside the bezel.
-            ui.allocate_ui(egui::vec2(ui.available_width(), 64.0), |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new("murmur screen")
-                            .font(unbounded(19.0))
-                            .color(gb::FG4),
-                    );
-                });
-            });
-            // Uniform bezel margins: the phone sits inside the window
-            // like a device on a mat — same air on all four sides.
-            const MARGIN: f32 = 18.0;
-            let avail = ui.available_size() - egui::vec2(MARGIN * 2.0, MARGIN * 1.6);
+            // The window IS the device: no mat, no bezel, no air. The
+            // only non-screen chrome is a thin strip on top that reads
+            // as the phone's own display continuing upward — same dark
+            // fill, one quiet caption — and everything below it is
+            // mirror pixels edge to edge.
+            const STRIP: f32 = 28.0;
+            let strip_rect = egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(ui.available_width(), STRIP),
+            );
+            ui.painter().rect_filled(strip_rect, egui::CornerRadius::ZERO, gb::BG0H);
+            ui.painter().text(
+                strip_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "murmur screen",
+                unbounded(12.0),
+                gb::FG4,
+            );
+            ui.allocate_rect(strip_rect, egui::Sense::hover());
+
+            let avail = ui.available_size();
             let (fw, fh) = self.frame_size;
             let tex_ratio = if fw > 0 && fh > 0 {
                 fw as f32 / fh as f32
@@ -818,9 +825,12 @@ impl eframe::App for ScreenApp {
             } else {
                 egui::vec2(avail.x, avail.x / tex_ratio)
             };
+            // Centered horizontally only: vertically the mirror fills
+            // edge to edge — the letterbox air, when aspect differs,
+            // collects at the bottom, not around the device.
             let origin = ui.cursor().min + egui::vec2(
-                MARGIN + ((avail.x - size.x) / 2.0).max(0.0),
-                ((avail.y - size.y) / 2.0).max(0.0),
+                ((avail.x - size.x) / 2.0).max(0.0),
+                0.0,
             );
             let rect = egui::Rect::from_min_size(origin, size);
             // The interactive surface only exists while streaming —
