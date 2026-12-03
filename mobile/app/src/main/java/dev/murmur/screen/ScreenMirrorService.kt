@@ -52,6 +52,7 @@ class ScreenMirrorService : Service() {
     private var display: android.hardware.display.VirtualDisplay? = null
     private var codec: MediaCodec? = null
     private var reader: ImageReader? = null
+    private var glPipeline: GlCapturePipeline? = null
 
     /** Current physical screen, refreshed on rotation. */
     private var displayBounds = Rect(1080, 2400, 0, 0)
@@ -141,31 +142,75 @@ class ScreenMirrorService : Service() {
         captureW = w
         captureH = h
 
-        // Input BUFFERS, not an input surface — this is the entire point
-        // of the capture redesign. A surface would be fed by SurfaceFlinger
-        // at the panel's refresh rate (120Hz here) with no way to throttle
-        // it, and every downstream layer would drown in four times the
-        // work a mirror can use. Sitting between the display and the
-        // encoder, this service samples the newest frame at a fixed 30fps
-        // cadence and drops everything in between — the one place in the
-        // whole pipeline where dropping frames is legal, because the
-        // H.264 reference chain has not been born yet.
-        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_SECONDS)
-            // Encoder-side latency budget: without these the vendor
-            // pipeline is free to hold several frames of lookahead —
-            // invisible in a recording, fatal in a live mirror.
-            setInteger(MediaFormat.KEY_LATENCY, 0)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        // TWO capture architectures, one contract: frames reach the encoder
+        // event-driven, drops — if any — happen before the reference chain
+        // exists, and timestamps stay honest.
+        //
+        // PRIMARY — the GPU path (GlCapturePipeline): VirtualDisplay renders
+        // into a SurfaceTexture, one quad draw lands it in the encoder's
+        // input surface. Zero CPU copies, colorspace conversion in sampler
+        // hardware, pacing owned by the compositor's own frame production
+        // (a virtual display is capped at 60Hz — exactly the target rate),
+        // backpressure from a busy encoder becomes fewer fps rather than
+        // growing lag because updateTexImage always jumps to the newest
+        // frame. This is the scrcpy architecture; it exists because copying
+        // pixels through the CPU is strictly worse in every dimension.
+        //
+        // FALLBACK — ImageReader + CPU conversion: some vendor stack that
+        // can't do EGL-recordable input surfaces. Detected once at init;
+        // the cost is real (ms per frame) but correct.
+        val gl = GlCapturePipeline(w, h)
+        gl.listener = object : GlCapturePipeline.FrameCostListener {
+            override fun onFrameRendered(costNs: Long) {
+                Stat.inputFrames++
+                Stat.convertNanos += costNs
+            }
+            override fun onFrameDropped() { Stat.inputDropped++ }
         }
-        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        enc.start()
-        codec = enc
+
+        var enc: MediaCodec? = null
+        var glActive = false
+        try {
+            val fmt = encoderFormat(w, h, surface = true)
+            enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            gl.attachEncoderInputSurface(enc)
+            // GL init is async on its own thread; the display must not be
+            // pointed at a surface that does not exist yet.
+            if (!gl.awaitReady(2_000)) throw RuntimeException("gl init timeout")
+            enc.start()
+            codec = enc
+            glActive = true
+            this.glPipeline = gl
+        } catch (e: Exception) {
+            android.util.Log.w("murmur-screen", "gl capture unavailable ($e) — cpu fallback")
+            runCatching { enc?.release() }
+            gl.release()
+        }
+
+        if (glActive) {
+            display = proj.createVirtualDisplay(
+                "murmur-screen",
+                w, h,
+                resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                gl.inputSurface,
+                null, null,
+            )
+            sendState()
+            scope.launch(Dispatchers.IO) { outputLoop(enc!!) }
+            statLoop()
+            return
+        }
+
+        // Input BUFFERS for the fallback path: the virtual display renders
+        // RGBA into an ImageReader, conversion to the encoder's YUV input
+        // happens on the CPU. Slower, but the floor every device can do.
+        val fmt = encoderFormat(w, h, surface = false)
+        val fb = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        fb.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        fb.start()
+        codec = fb
 
         // maxImages is tiny on purpose: the virtual display keeps producing
         // into the queue, and acquireLatestImage below discards everything
@@ -173,9 +218,7 @@ class ScreenMirrorService : Service() {
         // RGBA_8888, not YUV: it is the one pixel format every compositor can
         // render into. YUV_420_888 as a render target is nominally legal but
         // Samsung's gralloc hands back null planes and the resulting JNI
-        // check aborts the whole process (observed on m1q / S24) — so the
-        // YUV conversion the encoder needs happens on the CPU instead, which
-        // at 368x800x30fps costs low single-digit milliseconds per frame.
+        // check aborts the whole process (observed on m1q / S24).
         val ir = ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 3)
         reader = ir
 
@@ -189,10 +232,28 @@ class ScreenMirrorService : Service() {
         )
 
         sendState()
-        scope.launch(Dispatchers.IO) { inputLoop(enc, ir) }
-        scope.launch(Dispatchers.IO) { outputLoop(enc) }
+        scope.launch(Dispatchers.IO) { inputLoop(fb, ir) }
+        scope.launch(Dispatchers.IO) { outputLoop(fb) }
         statLoop()
     }
+
+    private fun encoderFormat(w: Int, h: Int, surface: Boolean): MediaFormat =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                if (surface) MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+            )
+            setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_SECONDS)
+            // Encoder-side latency budget: without these the vendor
+            // pipeline is free to hold several frames of lookahead —
+            // invisible in a recording, fatal in a live mirror.
+            setInteger(MediaFormat.KEY_LATENCY, 0)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
 
     private fun screenBounds(): Rect =
         getSystemService(android.view.WindowManager::class.java)
@@ -499,6 +560,8 @@ class ScreenMirrorService : Service() {
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         runCatching { reader?.close() }
+        runCatching { glPipeline?.release() }
+        glPipeline = null
         projection?.stop()
         display = null
         codec = null
