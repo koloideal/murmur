@@ -579,6 +579,9 @@ class ScreenMirrorService : Service() {
         runCatching { applicationContext.unregisterComponentCallbacks(configCallbacks) }
         runCatching { projection?.unregisterCallback(projectionCallback) }
         runCatching { display?.release() }
+        // Signal end-of-input before stop: an input-surface encoder
+        // waiting on its surface can hang inside stop() otherwise.
+        runCatching { codec?.signalEndOfInputStream() }
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         runCatching { reader?.close() }
