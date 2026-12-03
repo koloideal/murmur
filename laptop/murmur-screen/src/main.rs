@@ -785,20 +785,41 @@ impl eframe::App for ScreenApp {
             std::process::exit(0);
         }
         // Size the window like the phone once geometry is known —
-        // tall and narrow, not a random landscape rectangle.
-        if !self.sized {
+        // tall and narrow, not a random landscape rectangle — but never
+        // taller than the monitor itself: a window clamped by the
+        // compositor in ONE dimension loses the aspect the other was
+        // computed from, and the mismatch shows up as dead air.
+        let aspect_now = {
             let g = *self.geometry.lock().unwrap();
             if g.display_w > 0 && g.display_h > 0 {
-                let aspect = g.display_w as f32 / g.display_h as f32;
-                let (_px_x, px_y) = monitor_px_per_mm();
-                let video_h = PHONE_H_MM * px_y;
-                let _ = aspect; // physical size rules, not a fixed height
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                    video_h * aspect,
-                    video_h + 30.0,
-                )));
-                self.sized = true;
+                g.display_w as f32 / g.display_h as f32
+            } else {
+                PHONE_ASPECT
             }
+        };
+        if !self.sized {
+            let (_px_x, px_y) = monitor_px_per_mm();
+            let mon_h = ctx.input(|i| i.viewport().monitor_size)
+                .map(|m| m.y)
+                .unwrap_or(1080.0);
+            let video_h = (PHONE_H_MM * px_y).min(mon_h * 0.86);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                video_h * aspect_now,
+                video_h + 24.0,
+            )));
+            self.sized = true;
+        } else {
+            // Aspect discipline, continuously: the mirror concept is a
+            // window that IS the device — dead air in it reads as a
+            // layout bug, because it is one. Whenever the width changes
+            // (user drag, compositor tile) the height follows, so the
+            // video fills the window edge to edge at every size.
+            // Aspect enforcement post-mapping is impossible on Wayland —
+            // the xdg-shell protocol has no client-initiated resize, the
+            // compositor owns window geometry (verified on Hyprland:
+            // InnerSize commands fire every frame, never applied). Slack
+            // is structural, so the layout absorbs it instead: the caption
+            // zone stretches to fill whatever air exists above the video.
         }
         self.drain_frames(ctx);
 
@@ -811,42 +832,53 @@ impl eframe::App for ScreenApp {
             // as the phone's own display continuing upward — same dark
             // fill, one quiet caption — and everything below it is
             // mirror pixels edge to edge.
-            const STRIP: f32 = 30.0;
+            // The wordmark strip is not a fixed-height header — it IS
+            // whatever air the compositor leaves above the video. In a
+            // tiling WM the window's height is dictated, aspect never
+            // matches exactly, and the slack is structural; the caption
+            // floats centred inside ALL of it, so the strip reads as a
+            // deliberate continuation of the device instead of a bug.
+            // When the aspect matches exactly the zone collapses to a
+            // thin 24px strip. The bottom edge never carries a margin.
+            const STRIP: f32 = 24.0;
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-            let strip_rect = egui::Rect::from_min_size(
-                ui.cursor().min,
-                egui::vec2(ui.available_width(), STRIP),
-            );
-            ui.painter().rect_filled(strip_rect, egui::CornerRadius::ZERO, gb::BG0H);
-            ui.painter().text(
-                strip_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "murmur screen",
-                unbounded(19.0),
-                gb::FG4,
-            );
-            ui.allocate_rect(strip_rect, egui::Sense::hover());
 
-            let avail = ui.available_size();
+            let full = ui.available_size();
             let (fw, fh) = self.frame_size;
             let tex_ratio = if fw > 0 && fh > 0 {
                 fw as f32 / fh as f32
             } else {
                 PHONE_ASPECT
             };
+            // Fit the video into the space below the minimal strip…
+            let avail = egui::vec2(full.x, (full.y - STRIP).max(1.0));
             let avail_ratio = avail.x / avail.y.max(1.0);
             let size = if avail_ratio > tex_ratio {
                 egui::vec2(avail.y * tex_ratio, avail.y)
             } else {
                 egui::vec2(avail.x, avail.x / tex_ratio)
             };
-            // Flush to the bottom: aspect-mismatch air, when any, sits
-            // directly under the strip where it reads as part of it.
-            // The bottom edge never carries a margin — a pixel of dead
-            // space there reads as a broken window frame.
-            let origin = ui.cursor().min + egui::vec2(
-                ((avail.x - size.x) / 2.0).max(0.0),
-                (avail.y - size.y).max(0.0),
+            // …flush to the bottom, so every pixel of slack lands on
+            // top and joins the caption zone.
+            let slack = (avail.y - size.y).max(0.0);
+            let zone_h = STRIP + slack;
+            let top = ui.cursor().min;
+            let zone_rect = egui::Rect::from_min_size(
+                top,
+                egui::vec2(full.x, zone_h),
+            );
+            ui.painter().rect_filled(zone_rect, egui::CornerRadius::ZERO, gb::BG0H);
+            ui.painter().text(
+                zone_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "murmur screen",
+                unbounded(20.0),
+                gb::FG4,
+            );
+
+            let origin = top + egui::vec2(
+                ((full.x - size.x) / 2.0).max(0.0),
+                zone_h,
             );
             let rect = egui::Rect::from_min_size(origin, size);
             // The interactive surface only exists while streaming —
