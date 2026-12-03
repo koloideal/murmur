@@ -175,11 +175,20 @@ class GlCapturePipeline(
      *  swapBuffers blocking on a busy encoder IS the backpressure — the
      *  next updateTexImage simply jumps to whatever frame is newest then,
      *  which is exactly the drop-semantics a live mirror wants. */
+    private var lastRenderedTimestamp = 0L
+
     private fun onFrame(st: SurfaceTexture) {
         if (!running) return
         val t0 = System.nanoTime()
         try {
+            // Queued callbacks must not multiply work: if a previous
+            // callback already consumed this frame (or a NEWER one —
+            // updateTexImage jumps to latest), this one is a no-op.
+            // Without the guard a busy encoder turns the handler queue
+            // into redundant renders of the same frame.
             st.updateTexImage()
+            if (st.timestamp == lastRenderedTimestamp) return
+            lastRenderedTimestamp = st.timestamp
             st.getTransformMatrix(texMatrix)
             GLES20.glViewport(0, 0, width, height)
             GLES20.glUseProgram(program)
