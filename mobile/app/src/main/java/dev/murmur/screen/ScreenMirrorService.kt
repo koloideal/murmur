@@ -587,14 +587,20 @@ class ScreenMirrorService : Service() {
         runCatching { applicationContext.unregisterComponentCallbacks(configCallbacks) }
         runCatching { projection?.unregisterCallback(projectionCallback) }
         runCatching { display?.release() }
+        // Teardown order is load-bearing. The GL thread renders INTO
+        // the encoder's input surface — if the codec dies while a
+        // swapBuffers is mid-flight, that's the same class of native
+        // crash the output-loop race was. So: GL pipeline first (its
+        // release flips running=false, rendering stops on its thread),
+        // then end-of-input, then the codec.
+        runCatching { glPipeline?.release() }
+        glPipeline = null
         // Signal end-of-input before stop: an input-surface encoder
         // waiting on its surface can hang inside stop() otherwise.
         runCatching { codec?.signalEndOfInputStream() }
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         runCatching { reader?.close() }
-        runCatching { glPipeline?.release() }
-        glPipeline = null
         projection?.stop()
         display = null
         codec = null
