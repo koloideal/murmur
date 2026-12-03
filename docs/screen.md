@@ -64,7 +64,17 @@ are not wired into the viewer yet.
 
 ## What you see is what you control
 
-The capture is scaled to **1280 px on the long edge** at 30 fps,
+The capture is scaled to **~800 px on the long edge** at the panel's
+own refresh (a virtual display is capped at 60 Hz — the compositor IS
+the pacer, no artificial throttle needed). Capture is zero-copy GPU
+end to end: the virtual display renders into a SurfaceTexture, one
+quad draw moves the frame into the encoder's input surface, and the
+colorspace conversion happens in sampler hardware — no CPU ever
+touches a pixel. Encoder output presentation times carry the frame's
+true compositor birth time (forwarded via eglPresentationTimeANDROID),
+so viewer-side latency overlays read glass-to-glass truth. B-frames
+are banned outright: reordering output behind future input is a fixed
+latency tax a mirror cannot pay.
 ~2.5 Mbit/s — enough for control, kind to battery and the mesh. When
 the phone rotates, Android letterboxes the real display inside the
 fixed-size capture; the phone publishes both geometries
