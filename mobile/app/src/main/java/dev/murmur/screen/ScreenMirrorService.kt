@@ -253,6 +253,10 @@ class ScreenMirrorService : Service() {
             // invisible in a recording, fatal in a live mirror.
             setInteger(MediaFormat.KEY_LATENCY, 0)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
+            // No B-frames, ever. B-frame coding reorders output behind
+            // future input — a fixed multi-frame latency tax on every
+            // single frame, exactly what a live mirror cannot pay.
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
         }
 
     private fun screenBounds(): Rect =
@@ -486,9 +490,26 @@ class ScreenMirrorService : Service() {
                         buf.get(bytes)
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                         val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                        // Wallclock at the encoder output — the zero point
-                        // of the end-to-end latency measurement.
-                        sendFrame(seq++, key, config, bytes, System.currentTimeMillis())
+                        // Timestamp honesty: presentationTimeUs carries the
+                        // compositor's birth time of the frame (nanoTime
+                        // domain, microseconds) on the GL path. Translating
+                        // it to wallclock makes the viewer's overlay read
+                        // true glass-to-glass latency — capture included.
+                        // A zero/pt matching wallclock (CPU fallback path
+                        // stamps differently) degrades to output-time.
+                        val ptsUs = info.presentationTimeUs
+                        val ts = if (ptsUs > 1_000_000_000L) {
+                            val ptsNanos = ptsUs * 1_000
+                            val ageNanos = System.nanoTime() - ptsNanos
+                            if (ageNanos in 0..2_000_000_000L) {
+                                System.currentTimeMillis() - ageNanos / 1_000_000L
+                            } else {
+                                System.currentTimeMillis()
+                            }
+                        } else {
+                            System.currentTimeMillis()
+                        }
+                        sendFrame(seq++, key, config, bytes, ts)
                         Stat.framesEncoded++
                         Stat.bytesEncoded += n
                     }
@@ -580,7 +601,7 @@ class ScreenMirrorService : Service() {
         // upload cost per frame — the difference between a pipeline that
         // keeps up with a 120Hz display and one drowning in its backlog.
         private const val MAX_EDGE = 800
-        private const val BITRATE = 2_500_000
+        private const val BITRATE = 4_000_000
 // 60, not 30: the virtual display itself renders at 60Hz, so any
         // lower cadence quantizes motion into visible steps — the exact
         // "not smooth enough" the eye complains about. The wire cost is

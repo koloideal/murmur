@@ -275,6 +275,7 @@ fn main() -> anyhow::Result<()> {
         let mut pending: std::collections::BTreeMap<u64, (MediaFrame, Instant)> =
             std::collections::BTreeMap::new();
         let mut decode_total = std::time::Duration::ZERO;
+        let mut convert_total = std::time::Duration::ZERO;
         let mut decode_count = 0u32;
         let mut ok_out = 0u32;
         let mut ok_none = 0u32;
@@ -302,7 +303,9 @@ fn main() -> anyhow::Result<()> {
                         let mut buf = pool_rx.try_recv().unwrap_or_default();
                         buf.clear();
                         buf.resize(need, 0u8);
+                        let cv0 = Instant::now();
                         yuv.write_rgba8(&mut buf);
+                        convert_total += cv0.elapsed();
                         let img = FrameImage { width: w, height: h, rgba: buf, ts: f.ts };
                         if frame_tx.send(img).is_ok() {
                             render_depth.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -321,12 +324,14 @@ fn main() -> anyhow::Result<()> {
                         use std::io::Write as _;
                         let _ = writeln!(
                             log,
-                            "decoder: {:.1}ms/frame over {} — out {} buffered {} err {} skips {}",
+                            "decoder: {:.1}ms+{:.1}ms conv/frame over {} — out {} buffered {} err {} skips {}",
                             decode_total.as_secs_f64() * 1000.0 / decode_count as f64,
+                            convert_total.as_secs_f64() * 1000.0 / decode_count as f64,
                             decode_count, ok_out, ok_none, errs, skips
                         );
                     }
                     decode_total = std::time::Duration::ZERO;
+                    convert_total = std::time::Duration::ZERO;
                     decode_count = 0;
                     ok_out = 0;
                     ok_none = 0;
