@@ -78,6 +78,7 @@ class GlCapturePipeline(
     private var aTex = 0
     private var uTexMatrix = 0
     private var uMvp = 0
+    private var uSampler = 0
 
     private val texMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
@@ -151,6 +152,7 @@ class GlCapturePipeline(
         aTex = GLES20.glGetAttribLocation(program, "aTex")
         uTexMatrix = GLES20.glGetUniformLocation(program, "uTexMatrix")
         uMvp = GLES20.glGetUniformLocation(program, "uMvp")
+        uSampler = GLES20.glGetUniformLocation(program, "sTex")
 
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)
@@ -187,14 +189,22 @@ class GlCapturePipeline(
             // Without the guard a busy encoder turns the handler queue
             // into redundant renders of the same frame.
             st.updateTexImage()
-            if (st.timestamp == lastRenderedTimestamp) return
-            lastRenderedTimestamp = st.timestamp
+            // The duplicate guard keys on the compositor timestamp —
+            // but a producer that never fills timestamps hands us 0
+            // forever, which would read as "same frame" forever: total
+            // blackness from a dedup guard. 0 means unknown, and an
+            // unknown timestamp must render, never skip.
+            val ts = st.timestamp
+            if (ts != 0L && ts == lastRenderedTimestamp) return
+            if (ts != 0L) lastRenderedTimestamp = ts
             st.getTransformMatrix(texMatrix)
             GLES20.glViewport(0, 0, width, height)
             GLES20.glUseProgram(program)
             GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
             GLES20.glUniformMatrix4fv(uMvp, 1, false, mvpMatrix, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+            GLES20.glUniform1i(uSampler, 0)
 
             GLES20.glEnableVertexAttribArray(aPos)
             GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, VERTICES)
@@ -207,7 +217,7 @@ class GlCapturePipeline(
             // Birth time of THIS frame, not of submission — the encoder
             // timestamps its output from it, and the whole downstream
             // latency math (overlay, FIR pacing) reads true values.
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, st.timestamp)
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ts)
             if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
                 Log.w(TAG, "eglSwapBuffers failed: ${EGL14.eglGetError()}")
             }

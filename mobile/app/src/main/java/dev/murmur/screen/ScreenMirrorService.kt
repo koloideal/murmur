@@ -257,6 +257,14 @@ class ScreenMirrorService : Service() {
             // future input — a fixed multi-frame latency tax on every
             // single frame, exactly what a live mirror cannot pay.
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            // Operating-rate hint: some vendors pick a power-saving
+            // encode pipeline unless told the realtime target; at 60fps
+            // the difference between pipelines is dropped input frames.
+            try {
+                setInteger(MediaFormat.KEY_OPERATING_RATE, FPS)
+            } catch (_: Exception) {
+                // Pre-API-23 format keys throw on some vendors — hint only.
+            }
         }
 
     private fun screenBounds(): Rect =
