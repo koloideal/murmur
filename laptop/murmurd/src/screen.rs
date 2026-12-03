@@ -468,14 +468,17 @@ fn handle_viewer_line(bus: &Arc<Bus>, shared: &Arc<Shared>, line: &str) {
         "touch_down" => Some(ScreenOp::TouchDown {
             x: (v["x"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
             y: (v["y"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+            id: v["id"].as_u64().unwrap_or(0) as u32,
         }),
         "touch_move" => Some(ScreenOp::TouchMove {
             x: (v["x"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
             y: (v["y"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+            id: v["id"].as_u64().unwrap_or(0) as u32,
         }),
         "touch_up" => Some(ScreenOp::TouchUp {
             x: (v["x"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
             y: (v["y"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+            id: v["id"].as_u64().unwrap_or(0) as u32,
         }),
         "key" => v["text"].as_str().map(|text| ScreenOp::Key {
             text: text.chars().take(64).collect(),

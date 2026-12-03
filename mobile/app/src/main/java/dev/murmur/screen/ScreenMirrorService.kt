@@ -618,8 +618,8 @@ class ScreenMirrorService : Service() {
         // capturing far above it only multiplies encode, wire, decode and
         // upload cost per frame — the difference between a pipeline that
         // keeps up with a 120Hz display and one drowning in its backlog.
-        private const val MAX_EDGE = 800
-        private const val BITRATE = 4_000_000
+        private const val MAX_EDGE = 1600
+        private const val BITRATE = 8_000_000
 // 60, not 30: the virtual display itself renders at 60Hz, so any
         // lower cadence quantizes motion into visible steps — the exact
         // "not smooth enough" the eye complains about. The wire cost is

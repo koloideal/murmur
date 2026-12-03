@@ -59,17 +59,17 @@ class ScreenControlService : AccessibilityService() {
             "touch_down" -> {
                 val x = cmd.x ?: return
                 val y = cmd.y ?: return
-                touch.down(x, y)
+                touch.down(cmd.id ?: 0, x, y)
             }
             "touch_move" -> {
                 val x = cmd.x ?: return
                 val y = cmd.y ?: return
-                touch.move(x, y)
+                touch.move(cmd.id ?: 0, x, y)
             }
             "touch_up" -> {
                 val x = cmd.x ?: return
                 val y = cmd.y ?: return
-                touch.up(x, y)
+                touch.up(cmd.id ?: 0, x, y)
             }
             "key" -> {
                 val text = cmd.text ?: return
@@ -150,110 +150,96 @@ class ScreenControlService : AccessibilityService() {
     // holds. Segments must overlap slightly — a gap in the chain reads
     // as a lift — so the next segment is queued well before the current
     // one expires.
-    private inner class ContinuousTouch {
-        private var active = false
-        private var curX = 0f
-        private var curY = 0f      // where the chain currently ends (px)
-        private var targetX = 0f
-        private var targetY = 0f   // where the human's cursor is now
-        private var endPending = false
-        private var chain: GestureDescription? = null
-        private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    /** One live finger. Positions are physical-display pixels;
+     *  cur = where the injected chain currently ends, target =
+     *  where the human's pointer for this slot is now. */
+    private class Finger(
+        var curX: Float,
+        var curY: Float,
+        var targetX: Float,
+        var targetY: Float,
+    ) {
+        var endPending = false
+    }
 
-        // Segment length: long enough that queuing jitter never gaps the
-        // chain, short enough that movement latency stays human-scale.
+    private inner class MultiTouch {
+        // Id-keyed, iteration-ordered by id so the stroke order inside
+        // every combined gesture is stable — continuation matches
+        // strokes across gestures in order, and an unstable order
+        // would cross the chains.
+        private val fingers = java.util.TreeMap<Int, Finger>()
+        private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        private var ticking = false
         private val segMs = 60L
 
-        fun down(nx: Float, ny: Float) {
+        fun down(id: Int, nx: Float, ny: Float) {
             val (w, h) = screenMetrics()
             val px = px(nx, w).toFloat()
             val py = px(ny, h).toFloat()
-            if (active) endChain(px, py)  // a second down ends the first — never leave two fingers
-            active = true
-            endPending = false
-            curX = px; curY = py
-            targetX = px; targetY = py
-            pushSegment(willContinue = true)
+            fingers[id]?.let { it.endPending = true }  // a re-down lifts the stale chain first
+            fingers[id] = Finger(px, py, px, py)
+            pump()
         }
 
-        fun move(nx: Float, ny: Float) {
-            if (!active) return
+        fun move(id: Int, nx: Float, ny: Float) {
+            val f = fingers[id] ?: return
             val (w, h) = screenMetrics()
-            targetX = px(nx, w).toFloat()
-            targetY = px(ny, h).toFloat()
+            f.targetX = px(nx, w).toFloat()
+            f.targetY = px(ny, h).toFloat()
         }
 
-        fun up(nx: Float, ny: Float) {
-            if (!active) return
+        fun up(id: Int, nx: Float, ny: Float) {
+            val f = fingers[id] ?: return
             val (w, h) = screenMetrics()
-            targetX = px(nx, w).toFloat()
-            targetY = px(ny, h).toFloat()
-            endPending = true
+            f.targetX = px(nx, w).toFloat()
+            f.targetY = px(ny, h).toFloat()
+            f.endPending = true
         }
 
-        /** One chain segment from the current position toward the
-         *  target. Covers the full remaining distance in one segment —
-         *  a segment is not a fixed time slice of travel, it is the
-         *  travel itself, so fast drags track in one segment and slow
-         *  ones in many. */
-        private fun pushSegment(willContinue: Boolean) {
-            val path = Path().apply {
-                moveTo(curX, curY)
-                if (targetX != curX || targetY != curY) {
-                    lineTo(targetX, targetY)
-                } else {
-                    // Zero-length hold: the path API needs a line to
-                    // exist, so draw a nanometre.
-                    lineTo(curX + 0.01f, curY)
-                }
-            }
-            curX = targetX
-            curY = targetY
-            // `continued` in the constructor is really WILL-continue:
-            // true on every segment of the living chain, false only on
-            // the one that lifts the finger. A continued=false stroke
-            // ends the touch sequence when it finishes — passing false
-            // on the opening segment would make every touch a 90ms tap.
-            val stroke = GestureDescription.StrokeDescription(path, 0, segMs, willContinue)
-            val g = GestureDescription.Builder().addStroke(stroke).build()
-            chain = g
-            dispatchGesture(g, null, null)
-            if (willContinue) {
-                // Next segment lands before this one ends: a gap in the
-                // chain reads as a finger lift mid-drag.
-                handler.postDelayed({ tick() }, segMs * 3 / 4)
-            } else {
-                active = false
-                chain = null
-            }
-        }
-
-        private fun tick() {
-            if (!active) return
-            if (endPending) {
-                endChain(targetX, targetY)
+        /** Dispatch one combined gesture carrying every active finger.
+         *  Multi-stroke gestures are simultaneous independent touch
+         *  slots; continuation chains each of them across gestures, so
+         *  a pinch is two fingers that stay down while both tracks
+         *  evolve in real time — the same mechanism as the single-
+         *  finger chain, generalized. */
+        private fun pump() {
+            if (fingers.isEmpty()) {
+                ticking = false
                 return
             }
-            pushSegment(willContinue = true)
-        }
-
-        private fun endChain(x: Float, y: Float) {
-            targetX = x; targetY = y
-            val path = Path().apply {
-                moveTo(curX, curY)
-                lineTo(x, y)
+            val builder = GestureDescription.Builder()
+            val ended = mutableListOf<Int>()
+            for ((id, f) in fingers) {
+                val path = Path().apply {
+                    moveTo(f.curX, f.curY)
+                    if (f.targetX != f.curX || f.targetY != f.curY) {
+                        lineTo(f.targetX, f.targetY)
+                    } else {
+                        lineTo(f.curX + 0.01f, f.curY)  // zero-length hold
+                    }
+                }
+                f.curX = f.targetX
+                f.curY = f.targetY
+                val willContinue = !f.endPending
+                // `continued` in the constructor is really WILL-continue:
+                // true on every segment of the living chain, false only
+                // on the one that lifts this finger.
+                builder.addStroke(GestureDescription.StrokeDescription(path, 0, segMs, willContinue))
+                if (!willContinue) ended += id
             }
-            // Final segment: willContinue=false — the finger lifts at
-            // the end of this stroke, exactly where the human lifted.
-            val stroke = GestureDescription.StrokeDescription(path, 0, segMs, false)
-            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
-            active = false
-            endPending = false
-            chain = null
-            handler.removeCallbacksAndMessages(null)
+            dispatchGesture(builder.build(), null, null)
+            ended.forEach { fingers.remove(it) }
+            if (fingers.isNotEmpty()) {
+                ticking = true
+                // Next segment lands before this one ends: a gap in the
+                // chain reads as a finger lift mid-drag.
+                handler.postDelayed({ if (ticking) pump() }, segMs * 3 / 4)
+            } else {
+                ticking = false
+            }
         }
     }
-    private val touch = ContinuousTouch()
+    private val touch = MultiTouch()
 
     // ---- Key-by-key text input -----------------------------------------
     //

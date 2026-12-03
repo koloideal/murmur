@@ -558,6 +558,7 @@ fn main() -> anyhow::Result<()> {
                 frame_size: (0, 0),
                 touch_active: false,
                 last_touch: None,
+                pinch: None,
                 scroll_acc: 0.0,
                 scroll_acc_x: 0.0,
                 stop_sent: false,
@@ -582,6 +583,13 @@ fn write_frame(writer: &Arc<Mutex<UnixStream>>, payload: &[u8]) {
     }
 }
 
+struct PinchState {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    last_zoom: std::time::Instant,
+}
+
 struct ScreenApp {
     frame_rx: mpsc::Receiver<FrameImage>,
     pool_tx: mpsc::Sender<Vec<u8>>,
@@ -594,6 +602,12 @@ struct ScreenApp {
     frame_size: (usize, usize),
     touch_active: bool,
     last_touch: Option<(f32, f32)>,
+    /// Live two-finger pinch being synthesized for the phone: the
+    /// center is frozen where the gesture began (normalized phone
+    /// coordinates), the radius evolves with the touchpad's zoom
+    /// factor. Ends after a quiet gap — touchpad pinch streams give
+    /// no explicit lift event.
+    pinch: Option<PinchState>,
     // Touchpad scroll accumulates in normalized phone-screen units until
     // it is worth one gesture — a swipe per pixel event would flood the
     // input channel, and the accessibility dispatcher coalesces worse.
@@ -781,7 +795,7 @@ impl eframe::App for ScreenApp {
                 let _ = aspect; // physical size rules, not a fixed height
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                     video_h * aspect,
-                    video_h + 28.0,
+                    video_h + 30.0,
                 )));
                 self.sized = true;
             }
@@ -797,7 +811,8 @@ impl eframe::App for ScreenApp {
             // as the phone's own display continuing upward — same dark
             // fill, one quiet caption — and everything below it is
             // mirror pixels edge to edge.
-            const STRIP: f32 = 28.0;
+            const STRIP: f32 = 30.0;
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             let strip_rect = egui::Rect::from_min_size(
                 ui.cursor().min,
                 egui::vec2(ui.available_width(), STRIP),
@@ -807,7 +822,7 @@ impl eframe::App for ScreenApp {
                 strip_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "murmur screen",
-                unbounded(12.0),
+                unbounded(19.0),
                 gb::FG4,
             );
             ui.allocate_rect(strip_rect, egui::Sense::hover());
@@ -825,12 +840,13 @@ impl eframe::App for ScreenApp {
             } else {
                 egui::vec2(avail.x, avail.x / tex_ratio)
             };
-            // Centered horizontally only: vertically the mirror fills
-            // edge to edge — the letterbox air, when aspect differs,
-            // collects at the bottom, not around the device.
+            // Flush to the bottom: aspect-mismatch air, when any, sits
+            // directly under the strip where it reads as part of it.
+            // The bottom edge never carries a margin — a pixel of dead
+            // space there reads as a broken window frame.
             let origin = ui.cursor().min + egui::vec2(
                 ((avail.x - size.x) / 2.0).max(0.0),
-                0.0,
+                (avail.y - size.y).max(0.0),
             );
             let rect = egui::Rect::from_min_size(origin, size);
             // The interactive surface only exists while streaming —
@@ -970,6 +986,66 @@ impl eframe::App for ScreenApp {
             // swipes start at the screen edge — Android's back gesture
             // only fires from the edge zone, which is exactly what makes
             // two-finger horizontal flicks leave apps.
+            // Touchpad pinch-to-zoom, synthesized as a real two-finger
+            // gesture. The phone's input model is a physical hand, so
+            // the only honest way to pinch it is two fingers that go
+            // down together, spread or gather live with the zoom
+            // factor, and lift together. Centers on the cursor: the
+            // photo zooms toward whatever the user is pointing at,
+            // matching how a phone in the hand behaves. Slots 1 and 2
+            // — slot 0 stays the plain one-finger pointer.
+            let zoom: f32 = ctx.input(|i| {
+                i.events.iter().filter_map(|e| match e {
+                    egui::Event::Zoom(f) => Some(*f),
+                    _ => None,
+                }).product()
+            });
+            if zoom != 1.0 {
+                self.scroll_acc = 0.0;
+                self.scroll_acc_x = 0.0;
+                let now = std::time::Instant::now();
+                let moved = if let Some(p) = &mut self.pinch {
+                    p.radius = (p.radius * zoom).clamp(0.015, 0.45);
+                    p.last_zoom = now;
+                    Some((p.cx - p.radius, p.cx + p.radius, p.cy))
+                } else {
+                    None
+                };
+                match moved {
+                    Some((x1, x2, cy)) => {
+                        self.send(json!({"type": "touch_move", "id": 1, "x": x1, "y": cy}));
+                        self.send(json!({"type": "touch_move", "id": 2, "x": x2, "y": cy}));
+                    }
+                    None => {
+                        if let Some(pos) = pointer_pos {
+                            if rect.contains(pos) {
+                                let (mut cx, cy) = self.to_phone_norm(pos, rect);
+                                cx = cx.clamp(0.08, 0.92);
+                                let radius = 0.04f32 * zoom;
+                                self.send(json!({"type": "touch_down", "id": 1, "x": cx - radius, "y": cy}));
+                                self.send(json!({"type": "touch_down", "id": 2, "x": cx + radius, "y": cy}));
+                                self.pinch = Some(PinchState {
+                                    cx, cy, radius, last_zoom: now,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(p) = &self.pinch {
+                if p.last_zoom.elapsed() > std::time::Duration::from_millis(160) {
+                    let (x1, x2) = (p.cx - p.radius, p.cx + p.radius);
+                    self.send(json!({"type": "touch_up", "id": 1, "x": x1, "y": p.cy}));
+                    self.send(json!({"type": "touch_up", "id": 2, "x": x2, "y": p.cy}));
+                    self.pinch = None;
+                    ctx.request_repaint();
+                } else {
+                    // The idle-lift deadline must tick even when no
+                    // input events arrive to wake the ui.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+
             if response.hovered() {
                 let d = ctx.input(|i| i.smooth_scroll_delta);
                 if rect.height() > 0.0 && rect.width() > 0.0 {

@@ -279,6 +279,7 @@ sealed class Msg {
         val y2: Float? = null,
         val duration_ms: Int? = null,
         val text: String? = null,
+        val id: Int? = null,
     ) : Msg()
 }
 

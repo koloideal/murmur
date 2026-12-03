@@ -446,46 +446,35 @@ class MurmurService : Service() {
         val pt = mediaPlaintext(seq, ts, key, config, bytes)
         if (pt.size > Envelope.MAX_PAYLOAD) return
 
-        // Routing discipline for media: a laptop reachable over a direct
-        // link AND advertising a UDP endpoint gets lossy datagrams —
-        // the transport live video is shaped for. Everyone else gets the
-        // guaranteed envelope path exactly as before. A laptop must
-        // never receive the same frame over both: duplicate seq numbers
-        // read as corruption downstream and would fire FIR storms.
-        val laptops = secrets.roster.filter { it.value.second == "laptop" }.keys
-        val udpCovered = mutableSetOf<String>()
+        // Routing discipline for media: UDP is an ACCELERATOR, never a
+        // replacement. Every frame takes the guaranteed envelope path —
+        // and laptops with a direct link plus an advertised endpoint
+        // additionally get a lossy datagram copy, which usually lands
+        // tens of milliseconds earlier. Duplication is safe by
+        // construction: the viewer's jitter buffer reads a repeated seq
+        // as a late straggler and drops it without a sound — "already
+        // accounted for; not loss". The earlier either/or design had a
+        // fatal hole: a daemon restart rebinds the ephemeral UDP port,
+        // endpoints never expire, and the phone kept spraying frames
+        // into a dead port with zero feedback — a permanent blackhole
+        // with no fallback, which is exactly what killed the mirror.
         if (to == Envelope.ALL) {
+            val laptops = secrets.roster.filter { it.value.second == "laptop" }.keys
             for (lap in laptops) {
                 val port = dev.murmur.core.UdpMediaPlane.endpointFor(lap) ?: continue
                 val addr = lan.peerAddr(lap) ?: continue
                 dev.murmur.core.UdpMediaPlane.sendFrame(this.key, addr, port, seq, ts, key, config, bytes)
-                udpCovered += lap
             }
         }
-        val targets = laptops.filter { it !in udpCovered }
-        if (udpCovered.isEmpty() || targets.isNotEmpty() || laptops.isEmpty()) {
-            val env = Envelope(
-                v = Envelope.VERSION,
-                from = secrets.deviceId!!,
-                to = to,
-                seq = if (::relay.isInitialized) relay.nextSeq() else localSeq.getAndIncrement(),
-                payload = Base64.encodeToString(this.key.seal(pt), Base64.NO_WRAP),
-            )
-            if (laptops.isEmpty() || udpCovered.isEmpty()) {
-                // No routing information yet — broadcast exactly as the
-                // classic path did; dedupe absorbs any overlap.
-                lan.sendIfPeer(env.toJson(), to, "screen")
-                if (::relay.isInitialized) relay.sendEnv(env)
-            } else {
-                // UDP covered part of the audience: the rest get unicast
-                // envelopes — the broadcast would double-deliver.
-                for (lap in targets) {
-                    val uni = env.copy(to = lap)
-                    lan.sendIfPeer(uni.toJson(), lap, "screen")
-                    if (::relay.isInitialized) relay.sendEnv(uni)
-                }
-            }
-        }
+        val env = Envelope(
+            v = Envelope.VERSION,
+            from = secrets.deviceId!!,
+            to = to,
+            seq = if (::relay.isInitialized) relay.nextSeq() else localSeq.getAndIncrement(),
+            payload = Base64.encodeToString(this.key.seal(pt), Base64.NO_WRAP),
+        )
+        lan.sendIfPeer(env.toJson(), to, "screen")
+        if (::relay.isInitialized) relay.sendEnv(env)
     }
 
     fun send(msg: Msg, to: String = Envelope.ALL) {

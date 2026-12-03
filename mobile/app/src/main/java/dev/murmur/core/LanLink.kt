@@ -470,13 +470,17 @@ class LanLink(
                 // a loser-direction registration is transient and must
                 // not starve the socket that survives the tie-break.
                 if (links[peer]?.dir == winnerDir(peer) || !started) continue
-                val s = runCatching {
+                val attempt = runCatching {
                     Socket().apply {
                         ctx?.let { LanNet.bindSocket(it, addr.hostString, this) }
                         connect(InetSocketAddress(addr.hostString, addr.port), DIAL_TIMEOUT_MS)
                         tcpNoDelay = true
                     }
-                }.getOrNull() ?: continue
+                }
+                val s = attempt.getOrNull() ?: run {
+                    Log.i(TAG, "dial ${addr.hostString}:${addr.port} ($peer) failed: ${attempt.exceptionOrNull()?.javaClass?.simpleName}: ${attempt.exceptionOrNull()?.message}")
+                    continue
+                }
                 val hi = sealedEnv(Msg.LanBeacon(LINK_PORT, "phone", lanAddr()))
                 val ok = runCatching {
                     s.getOutputStream().apply { write((hi.toJson() + "\n").toByteArray()); flush() }
@@ -542,10 +546,11 @@ class LanLink(
                     // Keep the winner-direction one — close the loser,
                     // even if the loser is this very socket.
                     if (existing.dir == winner && dir != winner) {
-                        Log.i(TAG, "lan link to ${env.from}: simultaneous dial, this socket loses")
+                        Log.i(TAG, "lan link to ${env.from}: simultaneous dial, this $dir loses to existing ${existing.dir} (winner=$winner)")
                         runCatching { s.close() }
                         return
                     }
+                    Log.i(TAG, "lan link to ${env.from}: replacing existing ${existing.dir} with this $dir (winner=$winner)")
                 }
                 val fresh = !links.containsKey(env.from)
                 // A reconnect replaces the stale link — close the old
@@ -599,7 +604,7 @@ class LanLink(
             }
             onMsg(env, s)
         }
-        peerId?.let { if (links[it]?.sock === s) drop(it, "read ended") }
+        peerId?.let { if (links[it]?.sock === s) drop(it, "read ended ($dir)") }
         runCatching { s.close() }
     }
 

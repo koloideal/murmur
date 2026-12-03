@@ -282,14 +282,23 @@ pub enum ScreenOp {
     TouchDown {
         x: f32,
         y: f32,
+        /// Multi-touch pointer slot: 0 is the plain single finger, a
+        /// synthesized pinch rides slots 1 and 2. Defaults to 0 so
+        /// pre-multi-touch wire payloads still parse.
+        #[serde(default)]
+        id: u32,
     },
     TouchMove {
         x: f32,
         y: f32,
+        #[serde(default)]
+        id: u32,
     },
     TouchUp {
         x: f32,
         y: f32,
+        #[serde(default)]
+        id: u32,
     },
     /// One typed character or short batch — key-by-key keyboard input
     /// appended at the cursor of the focused editable node, NOT the
