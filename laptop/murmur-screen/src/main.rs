@@ -383,7 +383,13 @@ fn main() -> anyhow::Result<()> {
                 let mut newest_key: Option<MediaFrame> = None;
                 while let Ok(queued) = wire_rx.try_recv() {
                     wire_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    if queued.key && !queued.config {
+                    if queued.config {
+                        // SPS/PPS is decoder STATE, not chain content —
+                        // dropping it in the drain would leave a fresh
+                        // decoder unable to decode even the keyframe we
+                        // jump to. Feed it through, it costs microseconds.
+                        let _ = decoder.decode(&queued.payload);
+                    } else if queued.key {
                         newest_key = Some(queued);
                     }
                 }
