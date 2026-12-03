@@ -273,9 +273,33 @@ pub enum ScreenOp {
         y2: f32,
         duration_ms: u32,
     },
-    /// Best-effort: writes the whole string into the focused editable
-    /// node. Not a key-by-key keyboard — see the Android accessibility
-    /// limits in docs/android.md.
+    /// Continuous-touch model: the viewer streams the pointer as it
+    /// actually moves — down where the press began, moves tracking the
+    /// drag live, up where the finger lifted. The phone replays this as
+    /// ONE ongoing stroke (continued gestures), so scrolling follows
+    /// the human hand instead of replaying an atomic flick after the
+    /// fact. Coordinates normalized to the physical display.
+    TouchDown {
+        x: f32,
+        y: f32,
+    },
+    TouchMove {
+        x: f32,
+        y: f32,
+    },
+    TouchUp {
+        x: f32,
+        y: f32,
+    },
+    /// One typed character or short batch — key-by-key keyboard input
+    /// appended at the cursor of the focused editable node, NOT the
+    /// whole-field overwrite the old Text op did.
+    Key {
+        text: String,
+    },
+    /// Backspace at the cursor of the focused editable node.
+    Backspace,
+    /// Deprecated whole-field overwrite, kept for wire compat.
     Text {
         text: String,
     },

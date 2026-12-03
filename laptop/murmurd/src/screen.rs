@@ -465,6 +465,22 @@ fn handle_viewer_line(bus: &Arc<Bus>, shared: &Arc<Shared>, line: &str) {
         "text" => v["text"].as_str().map(|text| ScreenOp::Text {
             text: text.chars().take(4096).collect(),
         }),
+        "touch_down" => Some(ScreenOp::TouchDown {
+            x: (v["x"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+            y: (v["y"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+        }),
+        "touch_move" => Some(ScreenOp::TouchMove {
+            x: (v["x"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+            y: (v["y"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+        }),
+        "touch_up" => Some(ScreenOp::TouchUp {
+            x: (v["x"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+            y: (v["y"].as_f64().unwrap_or(0.5) as f32).clamp(0.0, 1.0),
+        }),
+        "key" => v["text"].as_str().map(|text| ScreenOp::Key {
+            text: text.chars().take(64).collect(),
+        }),
+        "backspace" => Some(ScreenOp::Backspace),
         "keyframe" => {
             // FIR relay, rate-limited: a flapping viewer must not turn
             // into a keyframe flood — every IDR is a bandwidth spike.

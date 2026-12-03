@@ -556,12 +556,11 @@ fn main() -> anyhow::Result<()> {
                 geometry,
                 texture: None,
                 frame_size: (0, 0),
-                text: String::new(),
-                drag_start: None,
+                touch_active: false,
+                last_touch: None,
                 scroll_acc: 0.0,
                 scroll_acc_x: 0.0,
                 stop_sent: false,
-        text_focused: false,
                 sized: false,
                 latency_ms: 0,
                 fps: 0,
@@ -593,8 +592,8 @@ struct ScreenApp {
     geometry: Arc<Mutex<Geometry>>,
     texture: Option<egui::TextureHandle>,
     frame_size: (usize, usize),
-    text: String,
-    drag_start: Option<(egui::Pos2, Instant)>,
+    touch_active: bool,
+    last_touch: Option<(f32, f32)>,
     // Touchpad scroll accumulates in normalized phone-screen units until
     // it is worth one gesture — a swipe per pixel event would flood the
     // input channel, and the accessibility dispatcher coalesces worse.
@@ -603,7 +602,6 @@ struct ScreenApp {
     stop_sent: bool,
     /// Text field focus from the previous frame — Escape must not close
     /// the window out from under someone typing.
-    text_focused: bool,
     /// Window resized to the phone's aspect already — don't fight
     /// manual resizes afterwards.
     sized: bool,
@@ -734,11 +732,35 @@ impl eframe::App for ScreenApp {
         // window or leave the stream half-running.
         let close_key = ctx.input(|i| {
             (i.key_pressed(egui::Key::Q) && i.modifiers.ctrl)
-                || (i.key_pressed(egui::Key::Escape) && !self.text_focused)
+                || i.key_pressed(egui::Key::Escape)
         });
         if close_key {
             self.send_stop();
             std::process::exit(0);
+        }
+        // Native keyboard: no input bar, no focus widget — keystrokes
+        // ARE phone input. Clicking a field in the mirror focuses it on
+        // the phone; typing here appends at its cursor. egui hands text
+        // as unicode scalar events, so layouts and dead keys are the
+        // compositor's problem, not ours. Escape stays local (close),
+        // everything else printable crosses the wire.
+        for ev in ctx.input(|i| i.events.clone()) {
+            match ev {
+                egui::Event::Text(text) => {
+                    if !text.chars().any(|c| c.is_control()) {
+                        self.send(json!({"type": "key", "text": text}));
+                    }
+                }
+                egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => {
+                    self.send(json!({"type": "backspace"}));
+                }
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => {
+                    if !modifiers.ctrl {
+                        self.send(json!({"type": "key", "text": "\n"}));
+                    }
+                }
+                _ => {}
+            }
         }
         // The compositor's close (super+q, the X button) is only "hide
         // the window" — the mirror keeps flowing, the daemon's GOP
@@ -759,57 +781,12 @@ impl eframe::App for ScreenApp {
                 let _ = aspect; // physical size rules, not a fixed height
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                     video_h * aspect + 36.0 + 8.0,
-                    video_h + 64.0 + 29.0 + 76.0,
+                    video_h + 64.0 + 29.0,
                 )));
                 self.sized = true;
             }
         }
         self.drain_frames(ctx);
-
-        egui::TopBottomPanel::bottom("screen-controls")
-            .frame(
-                egui::Frame::none()
-                    .fill(gb::BG0)
-                    .inner_margin(egui::Margin::symmetric(12, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("text")
-                            .font(unbounded(11.0))
-                            .color(gb::FG4),
-                    );
-                    let edit = egui::TextEdit::singleline(&mut self.text)
-                        .hint_text(
-                            egui::RichText::new("write into the focused field")
-                                .color(gb::GRAY)
-                                .size(13.0),
-                        )
-                        .font(egui::FontId::proportional(13.0))
-                        .desired_width(f32::INFINITY);
-                    let resp = ui.add(edit);
-                    self.text_focused = resp.has_focus();
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let send_btn = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new("send")
-                                .font(unbounded(11.0))
-                                .color(gb::FG1),
-                        )
-                        .fill(gb::BG1),
-                    );
-                    if (enter || send_btn.clicked()) && !self.text.trim().is_empty() {
-                        self.send(json!({"type": "text", "text": self.text}));
-                        self.text.clear();
-                    }
-                });
-                ui.add_space(9.0);
-                ui.label(
-                    egui::RichText::new("click = tap · drag = swipe · ctrl+q stops the mirror")
-                        .size(11.0)
-                        .color(gb::GRAY),
-                );
-            });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(gb::BG0H))
@@ -926,33 +903,55 @@ impl eframe::App for ScreenApp {
                 Some(r) => r,
                 None => return,
             };
-            if response.clicked() {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    let (x, y) = self.to_phone_norm(pos, rect);
-                    self.send(json!({"type": "tap", "x": x, "y": y}));
+            // Continuous touch, streamed live. The phone's input
+            // pipeline is itself the tap/drag/long-press classifier —
+            // deciding locally what the gesture "means" and replaying an
+            // atomic impersonation of it is how the old model produced
+            // a canned flick no matter what the hand did. Here the
+            // pointer IS the finger: down where it lands, moves as it
+            // moves, up where it lifts. A click is a quick down+up and
+            // reads as a tap; a drag tracks live; a long press is just
+            // the finger staying down. Zero gesture logic on this side.
+            let pointer_down = ctx.input(|i| i.pointer.primary_down());
+            let pointer_pressed = ctx.input(|i| i.pointer.primary_pressed());
+            let pointer_released = ctx.input(|i| i.pointer.primary_released());
+            let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
+            if pointer_pressed && !self.touch_active {
+                if let Some(pos) = pointer_pos {
+                    if rect.contains(pos) {
+                        let (x, y) = self.to_phone_norm(pos, rect);
+                        self.send(json!({"type": "touch_down", "x": x, "y": y}));
+                        self.touch_active = true;
+                        self.last_touch = Some((x, y));
+                    }
                 }
             }
-            if response.drag_started() {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    self.drag_start = Some((pos, Instant::now()));
+            if self.touch_active {
+                if pointer_down {
+                    if let Some(pos) = pointer_pos {
+                        let (x, y) = self.to_phone_norm(pos, rect);
+                        // Position clamped inside the content — a drag
+                        // leaving the window keeps sliding along the
+                        // phone's edge instead of dying at the bezel.
+                        if self.last_touch != Some((x, y)) {
+                            self.send(json!({"type": "touch_move", "x": x, "y": y}));
+                            self.last_touch = Some((x, y));
+                        }
+                    }
+                }
+                if pointer_released {
+                    let (x, y) = pointer_pos
+                        .map(|p| self.to_phone_norm(p, rect))
+                        .or(self.last_touch)
+                        .unwrap_or((0.5, 0.5));
+                    self.send(json!({"type": "touch_up", "x": x, "y": y}));
+                    self.touch_active = false;
+                    self.last_touch = None;
                 }
             }
-            if response.drag_stopped() {
-                if let (Some((start, t0)), Some(end)) = (self.drag_start, response.interact_pointer_pos()) {
-                    let (x1, y1) = self.to_phone_norm(start, rect);
-                    let (x2, y2) = self.to_phone_norm(end, rect);
-                    let duration = t0.elapsed().as_millis().clamp(50, 5000) as u32;
-                    self.drag_start = None;
-                    self.send(json!({
-                        "type": "swipe",
-                        "x1": x1,
-                        "y1": y1,
-                        "x2": x2,
-                        "y2": y2,
-                        "duration_ms": duration,
-                    }));
-                }
-            }
+            // Silence the unused-response warning path: egui's own
+            // gesture recognition is deliberately unused now.
+            let _ = response.clicked();
             // Two-finger touchpad scroll → phone scrolling. egui hands us
             // smooth pixel deltas; a phone only understands gestures, so
             // deltas accumulate until they are worth one honest swipe.
