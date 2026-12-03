@@ -347,9 +347,10 @@ fn handle_wire(bus: &Arc<Bus>, shared: &Arc<Shared>, from: DeviceId, msg: &Messa
                     }
                     inner.frames.push_back(frame);
                 }
-                // Encoder keyframe interval is 2s at 30fps; cap the replay
-                // buffer defensively in case an OEM ignores it.
-                while inner.frames.len() > 180 {
+                // 5s GOP at 60fps is 300 frames; the cap must hold a full
+                // GOP or a late viewer's replay starts mid-chain — broken
+                // by construction. Headroom above that is defensive.
+                while inner.frames.len() > 360 {
                     inner.frames.pop_front();
                 }
             }

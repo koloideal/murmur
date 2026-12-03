@@ -613,7 +613,11 @@ class ScreenMirrorService : Service() {
         // the encoder (hardware) and the decoder (measured 2-4ms/frame)
         // hold this rate with margin.
         private const val FPS = 60
-        private const val I_FRAME_SECONDS = 2
+// FIR, not the GOP, is the loss-recovery mechanism now — a broken
+        // chain heals in one frame interval regardless of when the next
+        // periodic keyframe was due. So keyframes may be rare: each one
+        // is a bandwidth spike buying nothing the FIR doesn't already.
+        private const val I_FRAME_SECONDS = 5
 
         /** Dashboard truth — the card flips on capture start/stop. */
         val active = MutableStateFlow(false)
