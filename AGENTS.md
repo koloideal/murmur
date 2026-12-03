@@ -26,7 +26,12 @@ wire-level TCP+WS. Android: `cd mobile && ./gradlew testDebugUnitTest`.
 
 ## Daemon control
 
-`systemctl --user restart murmurd` after rebuilding `laptop/target/debug/murmurd`.
+`systemctl --user restart murmurd` after rebuilding — but FIRST copy the
+binary: the systemd unit runs `~/.local/bin/murmurd`, NOT the target dir.
+Forgetting the copy means systemd keeps running stale code while you
+debug a phantom (happened 2026-12-03: the whole binary-media refactor
+"did nothing" because the daemon was a day old). Same for
+`murmur-screen` and `murmurctl` in `~/.local/bin/`.
 murmurctl exit codes: 0 ok · 2 daemon down · 3 daemon-reported failure ·
 4 target unreachable — scripts branch on these, not on prose.
 

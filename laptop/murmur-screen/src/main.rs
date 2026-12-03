@@ -202,6 +202,15 @@ fn main() -> anyhow::Result<()> {
     // config lane: config frames arrive in the same ordered stream.
     use murmur_proto::media::MediaFrame;
     let (wire_tx, wire_rx) = mpsc::channel::<MediaFrame>();
+    // Wire-queue depth, shared as a counter (std channels hide len()).
+    // This is the decoder's realtime-debt gauge: frames arrive at the
+    // encoder's rate and leave at the decoder's rate — if the decoder
+    // ever falls behind, depth grows monotonically and every queued
+    // frame is a frame of ADDED latency. Queued staleness is loss in
+    // every sense that matters, so the answer is the same one the
+    // jitter buffer gives a broken chain: declare loss, FIR, restart
+    // at the freshest keyframe.
+    let wire_depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // RGBA buffer pool: the decoder fills a buffer and hands ownership
     // to the render side, which returns it here after use — 3MB of
     // alloc churn per frame becomes zero steady-state allocation.
@@ -209,6 +218,7 @@ fn main() -> anyhow::Result<()> {
     {
         let geometry = geometry.clone();
         let stream_end = stream_end.clone();
+        let wire_depth = wire_depth.clone();
         std::thread::spawn(move || {
             // Length-prefixed framing, demux by magic: binary media is
             // the hot path and never touches a JSON parser; control
@@ -229,7 +239,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 if MediaFrame::is_media(&payload) {
                     if let Some((mf, _)) = MediaFrame::decode(&payload) {
-                        let _ = wire_tx.send(mf);
+                        if wire_tx.send(mf).is_ok() {
+                            wire_depth.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     continue;
                 }
@@ -361,6 +373,39 @@ fn main() -> anyhow::Result<()> {
         }
 
         loop {
+            // Realtime debt check: if the decoder is behind by more
+            // than half a second of stream, everything queued is stale
+            // latency the user will see as lag. Drain to the freshest
+            // keyframe in the queue (or empty it entirely and wait),
+            // declare loss — the FIR resyncs the chain in one frame.
+            let depth = wire_depth.load(std::sync::atomic::Ordering::Relaxed);
+            if depth > 30 {
+                let mut newest_key: Option<MediaFrame> = None;
+                while let Ok(queued) = wire_rx.try_recv() {
+                    wire_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    if queued.key && !queued.config {
+                        newest_key = Some(queued);
+                    }
+                }
+                pending.clear();
+                match newest_key {
+                    // Chain intact from this keyframe onward — decode it
+                    // and keep going. No FIR needed: nothing was lost
+                    // on the wire, the debt was local queueing.
+                    Some(kf) => {
+                        expect_seq = Some(kf.seq.wrapping_add(1));
+                        emit!(kf);
+                    }
+                    // No keyframe queued at all — the chain ahead is
+                    // unusable without one. Declare loss: FIR resyncs.
+                    None => {
+                        expect_seq = None;
+                        declare_loss!();
+                    }
+                }
+                skips += 1;
+            }
+
             // Bounded wait: the jitter buffer's grace expiry needs a
             // timer even when no traffic arrives.
             let f = match wire_rx.recv_timeout(std::time::Duration::from_millis(30)) {
@@ -369,6 +414,7 @@ fn main() -> anyhow::Result<()> {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             if let Some(f) = f {
+                wire_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 if f.config {
                     let _ = decoder.decode(&f.payload);
                     continue;
