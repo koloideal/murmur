@@ -81,22 +81,37 @@ impl Shared {
         tx: mpsc::UnboundedSender<Envelope>,
         transport: crate::lan::Transport,
         dir: crate::lan::LinkDir,
+        killer: std::sync::Arc<std::net::TcpStream>,
     ) -> AdoptOutcome {
+        let mut replaced: Option<std::sync::Arc<std::net::TcpStream>> = None;
         {
             let mut lan = self.lan.lock().unwrap();
-            if matches!(lan.get(&peer), Some((t, _, _)) if t.same_channel(&tx)) {
+            if matches!(lan.get(&peer), Some((t, ..)) if t.same_channel(&tx)) {
                 return AdoptOutcome::Kept;
             }
             let winner = crate::lan::winner_dir(self.id, peer);
-            if let Some((_, _, old_dir)) = lan.get(&peer) {
+            if let Some((_, _, old_dir, _)) = lan.get(&peer) {
                 let old_wins = *old_dir == winner;
                 let new_wins = dir == winner;
                 if old_wins && !new_wins {
                     return AdoptOutcome::Rejected;
                 }
             }
-            lan.insert(peer, (tx, transport, dir));
+            if let Some((.., old_killer)) = lan.insert(peer, (tx, transport, dir, killer)) {
+                replaced = Some(old_killer);
+            }
             self.lan_rtt.lock().unwrap().insert(peer, 0);
+        }
+        // Kill the replaced link's socket for real — dropping its map
+        // entry alone never did anything: the reader task holds the
+        // socket open independent of the writer's channel, so parallel
+        // same-direction dials stacked up as live phantom links that
+        // kept forwarding traffic outside all bookkeeping. One
+        // shutdown() ends reader, writer and ping loop of the ghost
+        // at once, and its lan_clear then no-ops against the map —
+        // the entry already belongs to the replacement channel.
+        if let Some(old) = replaced {
+            let _ = old.shutdown(std::net::Shutdown::Both);
         }
         // The link-up is a rendezvous: announce so the peer pins our
         // identity + name, and re-announce presence — the heartbeat's
@@ -122,7 +137,7 @@ impl Shared {
             .lock()
             .unwrap()
             .iter()
-            .map(|(p, (_, t, _))| (*p, *t))
+            .map(|(p, (_, t, ..))| (*p, *t))
             .collect()
     }
 

@@ -370,7 +370,7 @@ pub(crate) fn peer_dial_permitted(
     // the surviving socket.
     let winner_up = {
         let lan = shared.lan.lock().unwrap();
-        matches!(lan.get(&peer), Some((_, _, d)) if *d == winner_dir(shared.id, peer))
+        matches!(lan.get(&peer), Some((_, _, d, _)) if *d == winner_dir(shared.id, peer))
     };
     if winner_up || (!trusted && !in_local_subnet(addr.ip())) {
         return false;
@@ -463,7 +463,7 @@ async fn redial_loop(shared: Arc<Shared>) {
         let linked: std::collections::HashSet<_> = {
             let lan = shared.lan.lock().unwrap();
             lan.iter()
-                .filter(|(p, (_, _, d))| *d == winner_dir(shared.id, **p))
+                .filter(|(p, (_, _, d, _))| *d == winner_dir(shared.id, **p))
                 .map(|(p, _)| *p)
                 .collect()
         };
@@ -553,6 +553,13 @@ fn spawn_link(
         Ok(v) => v,
         Err(_) => return,
     };
+    // A second dup of the shutdown handle — the verify timer owns the
+    // first; this one goes into the link map as the adopt-time kill
+    // switch that reaps replaced links instead of leaking them.
+    let killer = match probe.try_clone() {
+        Ok(k) => std::sync::Arc::new(k),
+        Err(_) => return,
+    };
     let remote_addr = s.peer_addr().ok();
     let transport = transport; // move-capture into the reader task
     let (r, w) = s.into_split();
@@ -598,6 +605,7 @@ fn spawn_link(
         remote_addr,
         transport,
         dir,
+        killer,
     ));
     tokio::spawn(ping_loop(shared.clone(), tx_hi));
 }
@@ -676,6 +684,7 @@ pub(crate) async fn link_reader(
     remote_addr: Option<SocketAddr>,
     transport: Transport,
     dir: LinkDir,
+    killer: std::sync::Arc<std::net::TcpStream>,
 ) {
     // Links have no handshake — an unauthenticated LAN peer could feed
     // newline-free garbage forever. `Take` bounds each line at the wire
@@ -801,7 +810,8 @@ pub(crate) async fn link_reader(
                     {
                         shared.lan_addr_set(env.from, SocketAddr::new(ip, LINK_PORT));
                     }
-                    if shared.lan_adopt(env.from, tx.clone(), transport, dir)
+                    if shared.lan_adopt(env.from, tx.clone(), transport, dir,
+                        killer.clone())
                         == crate::links::AdoptOutcome::Rejected
                     {
                         info!("lan: {} link down (tie-break loser)", env.from);

@@ -43,7 +43,12 @@ pub struct Shared {
     /// Live LAN links keyed by peer — a star/mesh fast-path: several
     /// devices can each hold a direct link, unicast picks its peer,
     /// broadcast gets an early copy on every link.
-    pub(crate) lan: Mutex<HashMap<DeviceId, (mpsc::UnboundedSender<Envelope>, crate::lan::Transport, crate::lan::LinkDir)>>,
+    /// The fourth tuple element is the link's kill switch: a dup'd
+    /// socket handle whose shutdown() drops the whole connection at
+    /// once. Replacement without it leaves the old reader/writer tasks
+    /// alive as unregistered ghosts — parallel phantom links pumping
+    /// traffic forever, the exact anatomy of the dial war.
+    pub(crate) lan: Mutex<HashMap<DeviceId, (mpsc::UnboundedSender<Envelope>, crate::lan::Transport, crate::lan::LinkDir, std::sync::Arc<std::net::TcpStream>)>>,
     /// This node's last measured round-trip per peer in ms
     /// (0 = unknown); each peer measures its own on its side.
     pub(crate) lan_rtt: Mutex<HashMap<DeviceId, u64>>,

@@ -24,6 +24,20 @@ mod tests {
 
     /// A fully in-memory node: real keyring derivation, real dedupe,
     /// real presence/election — only the disk and the wire are fake.
+    /// Throwaway socket stand-in for the adopt-time kill switch —
+    /// tests never shutdown() it for real, it just fills the tuple.
+    fn kk() -> std::sync::Arc<std::net::TcpStream> {
+        std::sync::Arc::new(
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| {
+                    let a = l.local_addr().unwrap();
+                    let _c = std::net::TcpStream::connect(a).unwrap();
+                    l.accept().map(|(s, _)| s)
+                })
+                .unwrap(),
+        )
+    }
+
     fn node(
         dev: u8,
         family: &FamilyKey,
@@ -219,23 +233,23 @@ mod tests {
             // Fresh adopt always succeeds.
             let a = mk();
             assert_eq!(
-                shared.lan_adopt(peer_big, a.clone(), Transport::Lan, LinkDir::Outbound),
+                shared.lan_adopt(peer_big, a.clone(), Transport::Lan, LinkDir::Outbound, kk()),
                 AdoptOutcome::Adopted
             );
             // Same channel is a no-op.
             assert_eq!(
-                shared.lan_adopt(peer_big, a, Transport::Lan, LinkDir::Outbound),
+                shared.lan_adopt(peer_big, a, Transport::Lan, LinkDir::Outbound, kk()),
                 AdoptOutcome::Kept
             );
             // Winner direction (Outbound for the bigger peer) holds: an
             // inbound challenger is rejected.
             assert_eq!(
-                shared.lan_adopt(peer_big, mk(), Transport::Lan, LinkDir::Inbound),
+                shared.lan_adopt(peer_big, mk(), Transport::Lan, LinkDir::Inbound, kk()),
                 AdoptOutcome::Rejected
             );
             // A winner-direction challenger replaces even a winner.
             assert_eq!(
-                shared.lan_adopt(peer_big, mk(), Transport::Lan, LinkDir::Outbound),
+                shared.lan_adopt(peer_big, mk(), Transport::Lan, LinkDir::Outbound, kk()),
                 AdoptOutcome::Adopted
             );
 
@@ -244,16 +258,16 @@ mod tests {
             // must yield to the winner-direction challenger.
             let loser = mk();
             assert_eq!(
-                shared.lan_adopt(peer_small, loser, Transport::Lan, LinkDir::Outbound),
+                shared.lan_adopt(peer_small, loser, Transport::Lan, LinkDir::Outbound, kk()),
                 AdoptOutcome::Adopted // no incumbent yet — adopted provisionally
             );
             assert_eq!(
-                shared.lan_adopt(peer_small, mk(), Transport::Lan, LinkDir::Inbound),
+                shared.lan_adopt(peer_small, mk(), Transport::Lan, LinkDir::Inbound, kk()),
                 AdoptOutcome::Adopted // inbound is winner here — evicts
             );
             // And once the winner holds, the loser is refused.
             assert_eq!(
-                shared.lan_adopt(peer_small, mk(), Transport::Lan, LinkDir::Outbound),
+                shared.lan_adopt(peer_small, mk(), Transport::Lan, LinkDir::Outbound, kk()),
                 AdoptOutcome::Rejected
             );
         });
@@ -328,12 +342,12 @@ mod tests {
 
             // A live winner-direction link makes any dial pure churn.
             let mk = || tokio::sync::mpsc::unbounded_channel().0;
-            shared.lan_adopt(big, mk(), Transport::Lan, LinkDir::Outbound);
+            shared.lan_adopt(big, mk(), Transport::Lan, LinkDir::Outbound, kk());
             assert!(!peer_dial_permitted(&shared, big, DeviceKind::Laptop, nonlocal, true, None, now));
             // But a loser-direction registration is transient — the flap
             // window must not starve the surviving socket's redial.
             shared.lan.lock().unwrap().clear();
-            shared.lan_adopt(big, mk(), Transport::Lan, LinkDir::Inbound);
+            shared.lan_adopt(big, mk(), Transport::Lan, LinkDir::Inbound, kk());
             assert!(peer_dial_permitted(&shared, big, DeviceKind::Laptop, nonlocal, true, None, now));
             shared.lan.lock().unwrap().clear();
 
@@ -457,6 +471,10 @@ mod tests {
                     client.local_addr().ok(),
                     Transport::Lan,
                     LinkDir::Inbound,
+                    std::sync::Arc::new(
+                        std::net::TcpListener::bind("127.0.0.1:0")
+                            .and_then(|l| l.accept()).map(|(s, _)| s).unwrap(),
+                    ),
                 ));
 
                 let write_beacon = async |client: &mut tokio::net::TcpStream,
@@ -528,7 +546,7 @@ mod tests {
             n.lan_addr_hint(peer, alt2);
 
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-            n.lan_adopt(peer, tx.clone(), Transport::Lan, LinkDir::Outbound);
+            n.lan_adopt(peer, tx.clone(), Transport::Lan, LinkDir::Outbound, kk());
             assert_eq!(n.lan_peers(), vec![peer]);
             n.lan_clear(&tx);
             assert!(n.lan_peers().is_empty());
@@ -590,8 +608,8 @@ mod tests {
             let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
             {
                 let mut lan = n.lan.lock().unwrap();
-                lan.insert(peer_a, (tx_a.clone(), Transport::Lan, LinkDir::Outbound));
-                lan.insert(peer_b, (tx_b.clone(), Transport::Lan, LinkDir::Outbound));
+                lan.insert(peer_a, (tx_a.clone(), Transport::Lan, LinkDir::Outbound, kk()));
+                lan.insert(peer_b, (tx_b.clone(), Transport::Lan, LinkDir::Outbound, kk()));
             }
             let key = n.keys.read().unwrap().current.clone();
             let seal = |to: Route, seq: u64| {
@@ -785,9 +803,9 @@ mod tests {
                 let (n, _o, _l, _lan) = node(me, &family2);
                 let mk = || tokio::sync::mpsc::unbounded_channel().0;
                 // loser's socket arrives first (worst case), winner's second
-                let o1 = n.lan_adopt(peer, mk(), Transport::Lan, first);
-                let o2 = n.lan_adopt(peer, mk(), Transport::Lan, second);
-                let dir = n.lan.lock().unwrap().get(&peer).map(|(_, _, d)| *d);
+                let o1 = n.lan_adopt(peer, mk(), Transport::Lan, first, kk());
+                let o2 = n.lan_adopt(peer, mk(), Transport::Lan, second, kk());
+                let dir = n.lan.lock().unwrap().get(&peer).map(|(_, _, d, _)| *d);
                 (o1, o2, dir)
             };
             let a = DeviceId([0x01; 8]);
@@ -807,14 +825,14 @@ mod tests {
             // rejected without evicting the winner — no oscillation.
             let (n, _o, _l, _lan) = node(0x01, &family);
             let mk = || tokio::sync::mpsc::unbounded_channel().0;
-            n.lan_adopt(b, mk(), Transport::Lan, LinkDir::Outbound);
+            n.lan_adopt(b, mk(), Transport::Lan, LinkDir::Outbound, kk());
             for _ in 0..8 {
                 assert_eq!(
-                    n.lan_adopt(b, mk(), Transport::Lan, LinkDir::Inbound),
+                    n.lan_adopt(b, mk(), Transport::Lan, LinkDir::Inbound, kk()),
                     AdoptOutcome::Rejected
                 );
                 assert_eq!(
-                    n.lan.lock().unwrap().get(&b).map(|(_, _, d)| *d),
+                    n.lan.lock().unwrap().get(&b).map(|(_, _, d, _)| *d),
                     Some(LinkDir::Outbound),
                     "winner never evicted by loser churn"
                 );
