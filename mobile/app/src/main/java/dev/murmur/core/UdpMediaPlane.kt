@@ -46,7 +46,14 @@ object UdpMediaPlane {
     private fun socket(): DatagramSocket? {
         sock?.let { return it }
         return runCatching {
-            DatagramSocket().also { sock = it }
+            DatagramSocket().also {
+                // Keyframes fragment into dozens of datagrams emitted in
+                // one tight loop — the default kernel send buffer drops
+                // the tail of exactly those bursts. Loss tolerance is by
+                // design, but self-inflicted loss is just waste.
+                it.sendBufferSize = 4 * 1024 * 1024
+                sock = it
+            }
         }.onFailure { Log.w(TAG, "udp socket: $it") }.getOrNull()
     }
 

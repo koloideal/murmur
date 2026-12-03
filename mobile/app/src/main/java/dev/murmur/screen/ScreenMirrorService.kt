@@ -442,6 +442,7 @@ class ScreenMirrorService : Service() {
     }
 
     private fun outputLoop(enc: MediaCodec) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
         val info = MediaCodec.BufferInfo()
         var seq = 0L
         while (scope.isActive && enc == codec) {

@@ -57,7 +57,9 @@ class GlCapturePipeline(
 
     var listener: FrameCostListener? = null
 
-    private val thread = HandlerThread("murmur-gl").apply { start() }
+    // Display-tier priority: this thread is on the capture critical path,
+    // a scheduling hiccup here is frame jitter on every laptop.
+    private val thread = HandlerThread("murmur-gl", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY

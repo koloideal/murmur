@@ -188,7 +188,17 @@ async fn run(ctx: FeatureCtx) -> anyhow::Result<()> {
     // bound ephemeral and advertised to streaming phones via
     // ScreenUdpEndpoint; datagrams authenticate themselves with the
     // family key, so no access control beyond AEAD is needed.
-    let udp = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let udp = {
+        // A keyframe arrives as dozens of fragments in microseconds;
+        // the default kernel receive buffer drops the tail of exactly
+        // those bursts. Loss is tolerable by design, self-inflicted
+        // loss is not.
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        s.set_recv_buffer_size(4 * 1024 * 1024)?;
+        s.set_nonblocking(true)?;
+        s.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
+        tokio::net::UdpSocket::from_std(std::net::UdpSocket::from(s))?
+    };
     let udp_port = udp.local_addr()?.port() as u32;
     UDP_PORT.store(udp_port as u64, Ordering::Relaxed);
     info!("screen udp media socket: :{udp_port}");
