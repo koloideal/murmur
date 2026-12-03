@@ -146,7 +146,16 @@ impl Bus {
                 "capture_h": g.capture_h,
             }).to_string().into_bytes());
         }
-        for f in inner.config.iter().chain(inner.frames.iter()) {
+        // Config + the NEWEST keyframe only. Replaying the whole GOP
+        // tail was the pre-FIR design: hundreds of stale P-frames the
+        // viewer must grind through at decode speed, for a picture
+        // already outdated when it lands — and the burst itself floods
+        // the viewer's wire queue into its realtime-debt drain, which
+        // then drops the chain the replay just delivered. The keyframe
+        // alone paints the screen instantly (mostly-static screens are
+        // usually pixel-identical to live); the viewer's cold-start FIR
+        // pulls a fresh keyframe within one frame interval.
+        if let Some(f) = inner.frames.iter().rev().find(|f| f.key) {
             out.push(f.encoded.clone());
         }
         out

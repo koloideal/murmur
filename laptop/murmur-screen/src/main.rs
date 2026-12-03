@@ -426,12 +426,18 @@ fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 match expect_seq {
-                    // Chain dark — only a keyframe restarts it.
+                    // Chain dark — only a keyframe restarts it. But
+                    // waiting for the 5s GOP is the OLD contract: FIR
+                    // exists precisely so a mid-stream join heals in
+                    // one frame interval. Ask, don't wait. The daemon
+                    // rate-limits FIR upstream; the replay keyframe
+                    // usually lands first anyway.
                     None => {
                         if f.key {
                             expect_seq = Some(f.seq.wrapping_add(1));
                             emit!(f);
                         } else {
+                            write_frame(&fir_writer, br#"{"type":"keyframe"}"#);
                             skips += 1;
                         }
                     }
