@@ -93,6 +93,32 @@ remote_etag() {
         | awk 'tolower($1) == "etag:" {e=$2} END {print e}'
 }
 
+# latest_tag — the newest release tag INCLUDING prereleases: the
+# /releases/latest endpoint systematically ignores pre-releases, which
+# makes alpha channels invisible through it. The API list is ordered
+# newest-first, so per_page=1 is the answer. Empty on failure — callers
+# fall back to the `latest` redirect (stable-only, better than nothing).
+# MURMUR_RELEASE_TAG pins a specific tag when set.
+latest_tag() {
+    if [ -n "${MURMUR_RELEASE_TAG:-}" ]; then
+        printf '%s' "$MURMUR_RELEASE_TAG"
+        return
+    fi
+    curl -fsSL --connect-timeout 10 \
+        "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null \
+        | tr -d '\r' | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+}
+
+# release_url ASSET — download URL for the asset on the resolved tag
+release_url() {
+    _tag=$(latest_tag)
+    if [ -n "$_tag" ]; then
+        printf 'https://github.com/%s/releases/download/%s/%s' "$REPO" "$_tag" "$1"
+    else
+        printf 'https://github.com/%s/releases/latest/download/%s' "$REPO" "$1"
+    fi
+}
+
 # dl_cached URL DEST — skip the download when DEST's stored etag
 # already matches the remote one; installs atomically otherwise.
 dl_cached() {
@@ -259,7 +285,7 @@ case "$(uname -m)" in
     *) die "unsupported arch: $(uname -m)" ;;
 esac
 
-URL="https://github.com/$REPO/releases/latest/download/murmurs-$TARGET"
+URL=$(release_url "murmurs-$TARGET")
 step "murmurs binary ($TARGET)"
 dl_cached "$URL" "$PREFIX/murmurs" || \
     die "download failed: $URL — check the network and that the release ships murmurs-$TARGET"
@@ -267,6 +293,28 @@ dl_cached "$URL" "$PREFIX/murmurs" || \
 # means the binary itself can't execute on this box
 _rc=0; "$PREFIX/murmurs" __probe >/dev/null 2>&1 || _rc=$?
 [ "$_rc" -lt 126 ] || die "$PREFIX/murmurs can't execute here (exit $_rc) — wrong arch or noexec $PREFIX?"
+
+# ---- PATH: the binary must be invocable by name, not just by path —
+# every hint this installer prints says `murmurs ...`, and on minimal
+# server images /usr/local/bin is outside the default PATH, leaving the
+# user with a relay they can't administer.
+case ":$PATH:" in
+    *":$PREFIX:"*) : ;;
+    *)
+        if [ -d /usr/bin ] && case ":$PATH:" in *":/usr/bin:"*) true ;; *) false ;; esac; then
+            if [ ! -e /usr/bin/murmurs ] || \
+               [ "$(readlink -f /usr/bin/murmurs 2>/dev/null)" = "$PREFIX/murmurs" ]; then
+                ln -sf "$PREFIX/murmurs" /usr/bin/murmurs
+                ok "PATH: $PREFIX not in PATH — symlinked /usr/bin/murmurs → $PREFIX/murmurs"
+            elif [ -e /usr/bin/murmurs ]; then
+                warn "PATH: $PREFIX not in PATH and /usr/bin/murmurs exists — not touching it;"
+                warn "  invoke the binary by full path: $PREFIX/murmurs"
+            fi
+        else
+            warn "PATH: $PREFIX is not in PATH — invoke the binary by full path: $PREFIX/murmurs"
+            warn "  or add it permanently:  echo 'export PATH=$PREFIX:\$PATH' >> /etc/profile.d/murmur.sh"
+        fi ;;
+esac
 
 # ---- proxy config + TLS
 case "$PROXY" in

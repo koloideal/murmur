@@ -60,6 +60,32 @@ remote_etag() {
         | awk 'tolower($1) == "etag:" {e=$2} END {print e}'
 }
 
+# latest_tag — the newest release tag INCLUDING prereleases: the
+# /releases/latest endpoint systematically ignores pre-releases, which
+# makes alpha channels invisible through it. The API list is ordered
+# newest-first, so per_page=1 is the answer. Empty on failure — callers
+# fall back to the `latest` redirect (stable-only, better than nothing).
+# MURMUR_RELEASE_TAG pins a specific tag when set.
+latest_tag() {
+    if [ -n "${MURMUR_RELEASE_TAG:-}" ]; then
+        printf '%s' "$MURMUR_RELEASE_TAG"
+        return
+    fi
+    curl -fsSL --connect-timeout 10 \
+        "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null \
+        | tr -d '\r' | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+}
+
+# release_url ASSET — download URL for the asset on the resolved tag
+release_url() {
+    _tag=$(latest_tag)
+    if [ -n "$_tag" ]; then
+        printf 'https://github.com/%s/releases/download/%s/%s' "$REPO" "$_tag" "$1"
+    else
+        printf 'https://github.com/%s/releases/latest/download/%s' "$REPO" "$1"
+    fi
+}
+
 # dl_cached URL DEST — skip the download when DEST's stored etag
 # already matches the remote one; installs atomically otherwise.
 dl_cached() {
@@ -242,7 +268,7 @@ if [ -n "$SRC" ]; then
 else
     for tool in murmurd murmurctl murmur-screen; do
         step "$tool binary"
-        _url="https://github.com/$REPO/releases/latest/download/$tool-$TARGET"
+        _url=$(release_url "$tool-$TARGET")
         dl_cached "$_url" "$BIN/$tool" || \
             die "download failed: $_url — check the network, or install a local build with MURMUR_BIN_SRC=DIR"
     done
