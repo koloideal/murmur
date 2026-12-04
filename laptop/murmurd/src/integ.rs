@@ -471,10 +471,7 @@ mod tests {
                     client.local_addr().ok(),
                     Transport::Lan,
                     LinkDir::Inbound,
-                    std::sync::Arc::new(
-                        std::net::TcpListener::bind("127.0.0.1:0")
-                            .and_then(|l| l.accept()).map(|(s, _)| s).unwrap(),
-                    ),
+                    kk(),
                 ));
 
                 let write_beacon = async |client: &mut tokio::net::TcpStream,
