@@ -8,34 +8,34 @@ daemon is its single writer.
 
 ## Commands
 
+The daemon binary is plumbing — users live in `murmurctl`. Provisioning
+(`join`, `found`) happens there; murmurd only runs the service:
+
 ```
 murmurd run          run the daemon (what the systemd unit starts)
-murmurd init         name, server, credentials — first device of a family
-murmurd join         join via invite code from `murmurctl invite`
 murmurd install      install the systemd user unit
 murmurd doctor       check config + relay reachability
 murmurd completions  shell completions on stdout
 ```
 
-Typical first run on a serverful family — the interactive installer
-(`install-client.sh`) walks this for you:
+A typical first run — the interactive installer (`install-client.sh`)
+walks this for you, and `murmurctl join` does provisioning + unit +
+start in one step:
 
 ```console
-$ murmurd init --name my-laptop --server wss://murmur.example.org --code T45K-TP6D
-$ murmurd install && systemctl --user start murmurd
-$ murmurd doctor
+$ murmurctl join T45K-TP6D --server wss://murmur.example.org
+$ murmurctl doctor
 ```
 
 Serverless instead:
 
 ```console
-$ murmurd init --kind serverless --name my-laptop
+$ murmurctl found --name my-laptop
 ```
 
-`murmurd doctor` audits the session: which Wayland protocols your
-compositor exposes (`ext-data-control-v1`, `ext-idle-notify-v1`), config
-validity, relay reachability. Exit code is non-zero when something
-required is missing.
+`murmurctl doctor` audits the session end to end: pairing state, daemon
+aliveness, which Wayland protocols your compositor exposes
+(`ext-data-control-v1`, `ext-idle-notify-v1`), relay reachability.
 
 ## Firewall
 
@@ -90,9 +90,9 @@ system requires self-builds: the installers pull release binaries.
 
 There is no self-updater on purpose — updating is re-running the same
 installer; config, keys and family membership live outside the binary
-paths and survive. When a protocol generation bumps, `murmurctl status`
-and the phone's status card both say "proto mismatch — upgrade the peer"
-instead of leaving you guessing at a silent offline.
+paths and survive. When a protocol generation bumps, `murmurctl status` and the phone's status card both say "proto
+mismatch — upgrade the peer" instead of leaving you guessing at a
+silent offline.
 
 ## Non-interactive install
 

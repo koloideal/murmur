@@ -4,6 +4,9 @@ The waybar island ships inside `murmurt`, a single self-contained Rust
 binary — scripts, OFL fonts (Unbounded, Onest), the
 tag image and config snippets are embedded at compile time.
 
+The user-facing entry point is `murmurctl island install|uninstall|doctor`
+— it drives this binary. `murmurt` itself is the plumbing underneath:
+
 ```
 murmurt install       scripts, fonts, dbus service, config merges
 murmurt uninstall     strip marker blocks, remove files

@@ -3,7 +3,7 @@
 
 use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand};
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
@@ -24,22 +24,59 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Revoke a device by id (kills it instantly on the server).
-    Revoke { device_id: String },
+    /// Kick a device out of the family — by name or id. Works the same
+    /// in serverless (key rotation) and serverful (relay revokes +
+    /// members rotate) families: any member can kick any other.
+    Kick { device: String },
+    /// Leave the family: revoke this laptop on the wire (best effort),
+    /// wipe its keys, stop the daemon. Binaries stay — re-join with a
+    /// fresh invite anytime.
+    Leave {
+        /// Don't ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Join a family: paste the invite string or type the XXXX-XXXX
+    /// code a member shows you in `murmurctl invite`. First device of
+    /// a relay family uses the bootstrap code (`sudo murmurs bootstrap-code`
+    /// on the relay host) with `--server`.
+    Join {
+        /// Invite string or XXXX-XXXX code.
+        code: String,
+        /// Relay wss:// URL (bootstrap) or the inviter's host[:port]
+        /// when the LAN beacon can't pass.
+        #[arg(long)]
+        server: Option<String>,
+        /// Display name for this laptop (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Found a new serverless family on this laptop — LAN-only, no
+    /// relay. Other devices join with `murmurctl invite` codes.
+    Found {
+        /// Display name for this laptop (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// Name the family itself (shows in status).
+        #[arg(long)]
+        family: Option<String>,
+    },
     /// Invite a new device: QR + code, then walk its request through
     /// accept → code check → confirm right here.
     Invite,
+    /// Rename this device — the family sees the new name within seconds.
+    Rename { name: String },
     /// Mint a fresh family key and hand it to every member (automatic
     /// after a revocation — this is the manual lever).
     Rotate,
-    /// Pairing requests: interactive walkthrough (no args), or the
-    /// scriptable accept / confirm steps.
-    Pair {
+    /// Diagnose the whole local setup: daemon, wayland plumbing, island.
+    Doctor,
+    /// The waybar island widget: install / uninstall / doctor. Without
+    /// arguments, whether it's installed and alive.
+    Island {
         #[command(subcommand)]
-        op: Option<PairOp>,
+        op: Option<IslandOp>,
     },
-    /// Broadcast a Message (JSON from stdin) to all devices (debug).
-    Send,
     /// Dial a LAN peer directly by ip[:port] — for networks where
     /// broadcast discovery can't pass (guest Wi-Fi, client isolation).
     Dial { addr: String },
@@ -60,11 +97,13 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
-enum PairOp {
-    /// Send our pubkey to a pending joiner (it can then show the SAS too).
-    Accept { session: String },
-    /// After the codes match: register the device and ship credentials.
-    Confirm { session: String },
+enum IslandOp {
+    /// Register the widget with waybar and install its binary bits.
+    Install,
+    /// Remove the widget registration and its bits.
+    Uninstall,
+    /// Check the widget's waybar integration.
+    Doctor,
 }
 
 fn sock_path() -> PathBuf {
@@ -198,28 +237,36 @@ fn banner(p: &Paint, sub: &str) {
 fn print_help(p: &Paint) {
     let d = |s: &str| p.dim(s);
     let c = |s: &str| p.accent(format!("murmurctl {s:<22}"));
-    let lines: Vec<String> = [
-        vec![String::new()],
+    banner(p, "murmur control - your family's command center");
+    let rows: Vec<String> = [
         vec![
-            format!("  {} connection, presence, active node", c("status")),
-            format!("  {} family devices (--all for revoked)", c("devices")),
+            format!("  {} who is in the family, what is alive", c("status")),
+            format!("  {} join a family with an invite code", c("join <code>")),
+            format!("  {} found a new serverless family here", c("found")),
             format!("  {} invite a device: QR + walkthrough", c("invite")),
-            format!("  {} pending pairing requests", c("pair")),
+            String::new(),
+            format!("  {} family members (--all for revoked)", c("devices")),
+            format!("  {} kick a device out, by name or id", c("kick <name|id>")),
+            format!("  {} rename this laptop", c("rename <name>")),
             format!("  {} rotate the family key", c("rotate")),
-            format!("  {} revoke a device (serverless: key rotation kicks it)", c("revoke")),
-            format!("  {} dial a LAN peer by ip[:port]", c("dial")),
-            format!("  {} remove every murmur artifact (--yes)", c("uninstall")),
+            String::new(),
+            format!("  {} open the phone screen mirror", c("screen")),
+            format!("  {} waybar widget: install / doctor", c("island …")),
+            format!("  {} diagnose the whole setup", c("doctor")),
+            format!("  {} dial a lan peer by ip[:port]", c("dial <addr>")),
+            String::new(),
+            format!("  {} leave the family, wipe keys", c("leave")),
+            format!("  {} remove every murmur artifact", c("uninstall")),
         ],
         vec![
             String::new(),
-            d("kick other devices from the relay host:"),
-            d("murmurs revoke --id <device>"),
+            d("first device of a relay family:"),
+            d("murmurctl join <bootstrap-code> --server wss://host:port/murmur"),
         ],
     ]
     .concat();
-    banner(p, "murmur control - control the running murmurd");
-    for l in &lines[1..] {
-        println!("  {l}");
+    for l in &rows {
+        println!("{l}");
     }
     println!();
 }
@@ -269,143 +316,243 @@ fn print_qr(data: &str) {
 
 fn cmd_status() -> anyhow::Result<()> {
     let p = Paint::new();
-    let d = ask(serde_json::json!({"cmd": "status"}))?;
-    let online = d["online"].as_bool() == Some(true);
-    let revoked = d["revoked"].as_bool() == Some(true);
-    let state = if online {
-        p.green("online")
-    } else if revoked {
-        p.red("revoked")
-    } else {
-        p.red("offline")
+
+    // Empty states first — they ARE the onboarding.
+    if murmur_state::unpaired() {
+        banner(&p, "");
+        println!("  {} this laptop is not in a family yet", p.dim("○"));
+        println!();
+        println!("  {}  {}", p.accent("murmurctl join <code>"), p.dim("join with a member's invite"));
+        println!("  {}  {}", p.accent("murmurctl found"), p.dim("start a new lan-only family here"));
+        println!();
+        return Ok(());
+    }
+    let d = match ask(serde_json::json!({"cmd": "status"})) {
+        Ok(d) => d,
+        Err(e) if e.downcast_ref::<DaemonDown>().is_some() => {
+            banner(&p, "");
+            println!("  {} paired, but the daemon is down", p.yellow("!"));
+            println!(
+                "  {}",
+                p.dim("systemctl --user start murmurd — or `murmurctl doctor` for the full picture")
+            );
+            println!();
+            std::process::exit(2);
+        }
+        Err(e) => return Err(e),
     };
 
+    let selfid = d["self"].as_str().unwrap_or_default();
+    let online = d["online"].as_bool() == Some(true);
+    let revoked = d["revoked"].as_bool() == Some(true);
+    let kind = d["family_kind"].as_str().unwrap_or("serverful");
+
+    // ---------- header ----------
     banner(&p, "");
+    let (dot, word) = if revoked {
+        (p.red("✗"), p.red("revoked"))
+    } else if online {
+        (p.green("●"), p.green("online"))
+    } else {
+        (p.dim("○"), p.yellow("offline"))
+    };
     println!(
-        "{} {} {}",
+        "  {} {} {}  {}",
+        dot,
         p.bold(d["name"].as_str().unwrap_or("?")),
-        p.dim(d["self"].as_str().unwrap_or("?")),
-        state,
+        word,
+        p.dim(selfid),
     );
-    let server = d["server"].as_str().filter(|s| !s.is_empty());
-    println!("  relay   {}", server.unwrap_or("— (serverless)"));
     let fam_name = d["family_name"].as_str().filter(|s| !s.is_empty());
     println!(
-        "  family  {} {}",
-        fam_name.unwrap_or("—"),
-        p.dim(format!(
-            "· {}",
-            d["family_kind"].as_str().unwrap_or("serverful")
-        )),
+        "    family  {} {}",
+        fam_name.map(|f| p.accent(f)).unwrap_or_else(|| p.dim("(unnamed)")),
+        p.dim(format!("· {kind} · key epoch {}", d["key_epoch"].as_u64().unwrap_or(0))),
     );
-    if let Some(peers) = d["lan_peers"].as_array().filter(|p| !p.is_empty()) {
-        let rtt = d["lan_rtt_ms"].as_object();
-        let addrs = d["lan_addrs"].as_object();
-        let usb: Vec<&str> = d["lan_usb"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
-        let list = peers
-            .iter()
-            .filter_map(|p| p.as_str())
-            .map(|p| {
-                let addr = addrs.and_then(|m| m.get(p)).and_then(primary_lan_addr);
-                let ms = rtt
-                    .and_then(|m| m.get(p))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let transport = if usb.contains(&p) { " usb" } else { "" };
-                match (addr, ms) {
-                    (Some(a), ms) if ms > 0 => format!("{p} {a}{transport} {ms}ms"),
-                    (Some(a), _) => format!("{p} {a}{transport}"),
-                    _ if ms > 0 => format!("{p} {ms}ms"),
-                    _ => p.to_string(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ");
-        println!("  lan     {}", p.green(format!("⇄ {list}")));
-    } else if let Some(addrs) = d["lan_addrs"].as_object().filter(|a| !a.is_empty()) {
-        // No live link, but remembered addresses are being redialed —
-        // say so instead of showing nothing.
-        let list = addrs
-            .iter()
-            .map(|(id, a)| format!("{id} {}", primary_lan_addr(a).unwrap_or("?")))
-            .collect::<Vec<_>>()
-            .join("  ");
-        println!("  lan     {}", p.dim(format!("↻ redialing {list}")));
-    } else if d["family_kind"].as_str() == Some("serverless") {
-        println!(
-            "  lan     {}",
-            p.dim("no peers — broadcast-filtered network? murmurctl dial <peer-ip>"),
-        );
-    }
-    if revoked {
-        println!(
-            "  {}",
-            p.red("this machine was removed from the family — re-pair: murmurd join --code …"),
-        );
-    }
-    println!(
-        "  key     epoch {}  {}",
-        d["key_epoch"].as_u64().unwrap_or(0),
-        p.dim(format!(
-            "· {} pinned member(s)",
-            d["members"].as_u64().unwrap_or(0)
-        )),
-    );
-
-    // Peers speaking another protocol generation — a family silently
-    // half-deaf is the worst failure mode, so it goes loud right here.
-    if let Some(mm) = d["proto_mismatch"].as_object().filter(|m| !m.is_empty()) {
-        let list = mm
-            .iter()
-            .map(|(id, v)| format!("{id} (v{})", v.as_u64().unwrap_or(0)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!("  {}", p.yellow(format!("proto   mismatch: {list} — upgrade the peer")));
+    if let Some(server) = d["server"].as_str().filter(|s| !s.is_empty()) {
+        println!("    relay   {}", p.dim(server));
     }
 
-    let selfid = d["self"].as_str().unwrap_or_default();
-    match d["active_node"].as_str() {
-        Some(id) => println!(
-            "  active  {}{}",
-            id,
+    // ---------- members ----------
+    // One row per member: presence state for laptops, reachability for
+    // everything, transport detail as the tail. Sorted: self, online
+    // by name, then offline.
+    let roster: Vec<&serde_json::Value> = d["roster"].as_array().into_iter().flatten().collect();
+    if !roster.is_empty() {
+        let lan_peers: Vec<&str> = d["lan_peers"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+        let lan_rtt = d["lan_rtt_ms"].as_object();
+        let mesh_rtt = d["mesh_rtt_ms"].as_object();
+        let heard = d["heard_ms"].as_object();
+        let lan_addrs = d["lan_addrs"].as_object();
+        let usb: Vec<&str> = d["lan_usb"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+        let presence: Vec<&serde_json::Value> = d["presence"].as_array().into_iter().flatten().collect();
+
+        struct Row<'a> {
+            id: &'a str,
+            name: String,
+            kind: &'a str,
+            me: bool,
+            online: bool,
+            state: String,
+            detail: String,
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        for m in &roster {
+            let id = m["id"].as_str().unwrap_or("?");
             if id == selfid {
-                p.green("  (me)")
-            } else {
-                String::new()
-            },
-        ),
-        None => println!("  active  {}", p.dim("none")),
-    }
+                continue; // self renders in the header
+            }
+            let name = m["name"].as_str().unwrap_or(id).to_string();
+            let mkind = m["kind"].as_str().unwrap_or("?");
+            let direct = lan_peers.contains(&id);
+            let heard_ts = heard.and_then(|h| h.get(id)).and_then(|v| v.as_u64());
+            let fresh = heard_ts.is_some_and(|ts| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                now_ms.saturating_sub(ts) < 30_000
+            });
+            let on = direct || fresh;
+            let pres = presence.iter().find(|x| x["device"].as_str() == Some(id));
+            let rtt_ms = lan_rtt.and_then(|m| m.get(id)).and_then(|v| v.as_u64())
+                .or_else(|| mesh_rtt.and_then(|m| m.get(id)).and_then(|v| v.as_u64()));
 
-    let mut presence: Vec<&serde_json::Value> =
-        d["presence"].as_array().into_iter().flatten().collect();
-    presence.sort_by_key(|p| p["device"].as_str() == Some(selfid));
-    presence.reverse();
-    if !presence.is_empty() {
-        println!("\n{}", p.bold("presence"));
-        for dev in presence {
-            let id = dev["device"].as_str().unwrap_or("?");
-            let state = dev["state"].as_str().unwrap_or("?");
-            let dot = if state == "active" {
-                p.green("●")
+            let (state, detail) = if !on {
+                match heard_ts {
+                    Some(ts) => ("offline".to_string(), format!("last seen {}", ago(ts / 1000))),
+                    None => ("offline".to_string(), "never heard".to_string()),
+                }
             } else {
-                p.dim("○")
+                let transport = if direct {
+                    let t = if usb.contains(&id) { "usb" } else { "lan" };
+                    match rtt_ms {
+                        Some(ms) if ms > 0 => format!("{t} · {ms}ms"),
+                        _ => t.to_string(),
+                    }
+                } else {
+                    match rtt_ms {
+                        Some(ms) if ms > 0 => format!("mesh · {ms}ms"),
+                        _ => "mesh".to_string(),
+                    }
+                };
+                match pres {
+                    Some(pr) => {
+                        let st = pr["state"].as_str().unwrap_or("?");
+                        let ts = pr["ts"].as_u64().unwrap_or(0);
+                        (format!("{st} {}", ago(ts)), transport)
+                    }
+                    None => ("online".to_string(), transport),
+                }
             };
-            let me = if id == selfid {
-                p.dim(" (me)")
+            rows.push(Row { id, name, kind: mkind, me: false, online: on, state, detail });
+        }
+        // self row — presence is local even offline
+        let self_pres = presence.iter().find(|x| x["device"].as_str() == Some(selfid));
+        let self_state = self_pres
+            .map(|pr| format!("{} {}", pr["state"].as_str().unwrap_or("?"), ago(pr["ts"].as_u64().unwrap_or(0))))
+            .unwrap_or_else(|| "online".into());
+        rows.insert(0, Row {
+            id: selfid,
+            name: d["name"].as_str().unwrap_or(selfid).to_string(),
+            kind: "laptop",
+            me: true,
+            online,
+            state: self_state,
+            detail: String::new(),
+        });
+        rows[1..].sort_by(|a, b| b.online.cmp(&a.online).then(a.name.cmp(&b.name)));
+
+        // chars().count(), not len() — names carry multibyte (·, ').
+        let nw = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(4).max(4);
+        let kw = rows.iter().map(|r| r.kind.len()).max().unwrap_or(6).max(6);
+        let sw = rows.iter().map(|r| r.state.len()).max().unwrap_or(6).max(6);
+        println!("\n  {}", p.bold("members"));
+        for r in &rows {
+            let dot = if r.online { p.green("●") } else { p.dim("○") };
+            // Pad plain first, color after — ANSI bytes must not eat the padding.
+            let name_pad = format!("{:<nw$}", r.name);
+            let nm = if r.me { p.bold(name_pad) } else { name_pad };
+            let me = if r.me { p.dim(" (you)") } else { String::new() };
+            let state_pad = format!("{:<width$}", r.state, width = sw);
+            let detail_pad = r.detail.clone();
+            let (state, detail) = if r.online {
+                (state_pad, p.dim(detail_pad).to_string())
             } else {
-                String::new()
+                (p.dim(state_pad).to_string(), p.dim(detail_pad).to_string())
             };
-            println!(
-                "  {dot} {id}{me}  {:<8} {}",
-                state,
-                p.dim(ago(dev["ts"].as_u64().unwrap_or(0))),
-            );
+            println!("  {dot} {nm}{me}  {}  {state}  {}", p.dim(format!("{:<kw$}", r.kind)), detail.trim_start());
+        }
+
+        // redial hints — remembered addresses without a live link
+        if lan_peers.is_empty() {
+            if let Some(addrs) = lan_addrs.filter(|a| !a.is_empty()) {
+                let n = addrs.len();
+                println!(
+                    "  {}",
+                    p.dim(format!("↻ redialing {n} remembered peer(s) — or murmurctl dial <ip>")),
+                );
+            } else if kind == "serverless" && rows.len() > 1 {
+                println!(
+                    "  {}",
+                    p.dim("no live lan links — broadcast-filtered network? murmurctl dial <peer-ip>"),
+                );
+            }
         }
     }
+
+    // ---------- activity ----------
+    let feats = d["features"].as_object();
+    let mut activity: Vec<String> = Vec::new();
+    if let Some(f) = feats.and_then(|f| f.get("screen")) {
+        if f["streaming"].as_bool() == Some(true) {
+            activity.push(format!("screen      {}", p.green("streaming")));
+        }
+    }
+    if let Some(f) = feats.and_then(|f| f.get("clipboard")) {
+        if let Some(lc) = f["last_clip"].as_object() {
+            let ts = lc["ts"].as_u64().unwrap_or(0);
+            let dir = lc["dir"].as_str().unwrap_or("?");
+            let origin = lc["origin"].as_str().unwrap_or("");
+            let who = roster.iter()
+                .find(|m| m["id"].as_str() == Some(origin))
+                .and_then(|m| m["name"].as_str())
+                .unwrap_or(origin);
+            let line = match dir {
+                "out" => format!("clipboard  {}", p.dim(format!("sent {}", ago(ts)))),
+                _ if !origin.is_empty() => format!("clipboard  {}", p.dim(format!("from {who} {}", ago(ts)))),
+                _ => format!("clipboard  {}", p.dim(ago(ts))),
+            };
+            activity.push(line);
+        }
+    }
+    if !activity.is_empty() {
+        println!("\n  {}", p.bold("activity"));
+        for a in activity {
+            println!("  {a}");
+        }
+    }
+
+    // ---------- attention ----------
+    let mut notes: Vec<String> = Vec::new();
+    if revoked {
+        notes.push(format!(
+            "{} this machine was removed from the family — `murmurctl leave` to wipe, then re-join",
+            p.red("✗"),
+        ));
+    }
+    if let Some(mm) = d["proto_mismatch"].as_object().filter(|m| !m.is_empty()) {
+        let list = mm.iter()
+            .map(|(id, v)| format!("{id} speaks v{}", v.as_u64().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        notes.push(format!("{} proto mismatch: {list} — upgrade the peer", p.yellow("!")));
+    }
+    if !notes.is_empty() {
+        println!("\n  {}", p.bold("attention"));
+        for n in notes {
+            println!("  {n}");
+        }
+    }
+    println!();
     Ok(())
 }
 
@@ -461,28 +608,424 @@ fn cmd_devices(all: bool) -> anyhow::Result<()> {
         };
         println!("  {dot} {name:<w$}  {id}{me}  {tail}");
     }
-    // A wiped or lost device never comes back — but nothing in this
-    // list says what to do about it. The hint costs one line exactly
-    // when it's relevant.
-    let zombies: Vec<&str> = devs
+    Ok(())
+}
+
+/// Resolve a user-typed device reference — a full or unambiguous
+/// prefix of the device id, or its display name (case-insensitive) —
+/// to the full device id. People remember names, not 16-hex ids.
+fn resolve_device(arg: &str, devs: &[serde_json::Value]) -> Option<(String, String)> {
+    let lower = arg.to_lowercase();
+    let by_name = devs
         .iter()
-        .filter(|x| {
-            x["online"].as_bool() != Some(true)
-                && x["revoked"].as_bool() != Some(true)
-                && x["device_id"].as_str() != Some(selfid)
-        })
-        .filter_map(|x| x["device_id"].as_str())
-        .collect();
-    if !zombies.is_empty() {
+        .filter(|x| x["name"].as_str().map(|n| n.to_lowercase()) == Some(lower.clone()))
+        .collect::<Vec<_>>();
+    if by_name.len() == 1 {
+        let x = by_name[0];
+        return Some((
+            x["device_id"].as_str()?.to_owned(),
+            x["name"].as_str().unwrap_or("?").to_owned(),
+        ));
+    }
+    let pref = devs
+        .iter()
+        .filter(|x| x["device_id"].as_str().map_or(false, |id| id.starts_with(&lower)))
+        .collect::<Vec<_>>();
+    if pref.len() == 1 {
+        let x = pref[0];
+        return Some((
+            x["device_id"].as_str()?.to_owned(),
+            x["name"].as_str().unwrap_or("?").to_owned(),
+        ));
+    }
+    None // no match, or ambiguous — refuse to guess
+}
+
+fn cmd_kick(device: String) -> anyhow::Result<()> {
+    let p = Paint::new();
+    let d = ask(serde_json::json!({"cmd": "devices"}))?;
+    let selfid = d["self"].as_str().unwrap_or_default().to_owned();
+    let devs = d["devices"].as_array().cloned().unwrap_or_default();
+    let Some((id, name)) = resolve_device(&device, &devs) else {
+        let names: Vec<String> = devs
+            .iter()
+            .filter_map(|x| x["name"].as_str().map(str::to_owned))
+            .collect();
+        anyhow::bail!(
+            "no device matches {device:?} — known: {}",
+            names.join(", ")
+        );
+    };
+    if id == selfid {
+        anyhow::bail!("that's this device — to leave the family: `murmurctl leave`");
+    }
+    ask(serde_json::json!({"cmd": "revoke", "device_id": id}))?;
+    println!(
+        "  {} {} kicked — connection dropped, remaining members rotate the key",
+        p.green("✓"),
+        name
+    );
+    Ok(())
+}
+
+fn cmd_leave(yes: bool) -> anyhow::Result<()> {
+    let p = Paint::new();
+    if murmur_state::unpaired() {
         println!(
             "  {}",
-            p.dim(format!(
-                "offline for good? wiped or lost devices leave the family with:  murmurctl revoke {}",
-                zombies[0]
-            ))
+            p.dim("this laptop is not in a family — nothing to leave")
+        );
+        return Ok(());
+    }
+    if !yes {
+        use std::io::Write;
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!("not a tty — re-run with --yes to confirm leaving");
+        }
+        print!(
+            "  {} ",
+            p.accent(
+                "leave the family? wipes this laptop's keys, revokes it on the relay — re-join with a fresh invite [y/N]"
+            )
+        );
+        std::io::stdout().flush()?;
+        let mut a = String::new();
+        std::io::stdin().read_line(&mut a)?;
+        if !matches!(a.trim().to_lowercase().as_str(), "y" | "yes") {
+            anyhow::bail!("aborted — still in the family");
+        }
+    }
+    // The daemon path: self-revoke over the wire, then it wipes and
+    // exits itself. DaemonDown falls back to a local-only wipe — the
+    // family keeps the entry, which the hint below says how to clear.
+    match ask(serde_json::json!({"cmd": "leave"})) {
+        Ok(d) => {
+            let on_wire = d["revoked_on_wire"].as_bool() == Some(true);
+            println!("  {} left the family — keys wiped, binaries kept", p.green("✓"));
+            if on_wire {
+                println!(
+                    "  {}",
+                    p.dim("revoked on the relay; remaining members rotate the family key")
+                );
+            } else {
+                let id = d["device_id"].as_str().unwrap_or("?");
+                println!(
+                    "  {}",
+                    p.yellow("the family didn't hear this (offline?) — the entry stays until a member runs:")
+                );
+                println!(
+                    "  {}",
+                    p.dim(format!(
+                        "murmurctl kick {id}  (or on the relay host: sudo murmurs revoke --id {id})"
+                    ))
+                );
+            }
+            println!(
+                "  {}",
+                p.dim("re-join anytime: `murmurctl invite` on a member device, then `murmurctl join`")
+            );
+            Ok(())
+        }
+        Err(e) if e.downcast_ref::<DaemonDown>().is_some() => {
+            let id = murmur_state::device_id().unwrap_or_default();
+            let wiped = murmur_state::wipe_family_state();
+            if wiped.is_empty() {
+                anyhow::bail!("nothing to wipe — family state already gone");
+            }
+            println!(
+                "  {} left the family (local wipe — murmurd was not running)",
+                p.green("✓")
+            );
+            println!(
+                "  {}",
+                p.yellow("the family keeps this entry until a member kicks it:")
+            );
+            println!(
+                "  {}",
+                p.dim(format!(
+                    "murmurctl kick {id}  (or on the relay host: sudo murmurs revoke --id {id})"
+                ))
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ---------- join / found: family provisioning ----------
+
+/// Provisioning runs in a fresh process state — refuse early when this
+/// laptop is already in a family, before any network traffic happens.
+fn ensure_unpaired() -> anyhow::Result<()> {
+    if !murmur_state::unpaired() {
+        anyhow::bail!(
+            "this laptop is already in a family — `murmurctl leave` first \
+             (or `murmurctl status` to see it)"
         );
     }
     Ok(())
+}
+
+fn cmd_join(code: &str, server: Option<String>, name: Option<String>) -> anyhow::Result<()> {
+    ensure_unpaired()?;
+    let p = Paint::new();
+    banner(&p, "join a family");
+    let name = name
+        .or_else(murmur_state::config::hostname)
+        .unwrap_or_else(|| "murmur-laptop".into());
+
+    let code = code.to_owned();
+    let server2 = server.clone();
+    let name2 = name.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("tokio runtime")?;
+    let paired = rt.block_on(murmur_state::join::join(&code, &name2, server2.as_deref()))?;
+
+    finish_provisioning(&p, &paired, &name)
+}
+
+fn finish_provisioning(
+    p: &Paint,
+    paired: &murmur_state::join::Paired,
+    name: &str,
+) -> anyhow::Result<()> {
+    use murmur_state::config::{Config, Secrets};
+    let cfg = Config {
+        family_kind: paired.kind,
+        server_url: paired.server_url.clone(),
+        name: name.to_owned(),
+        lan_seeds: paired
+            .seed
+            .as_ref()
+            .map(|(id, ip)| vec![format!("{id}@{ip}")])
+            .unwrap_or_default(),
+        ..Config::default()
+    };
+    let secrets = Secrets {
+        device_id: paired.device_id.to_string(),
+        auth_token_hex: paired.token_hex.clone(),
+        family_key_hex: paired.family_key_hex.clone(),
+        key_epoch: paired.key_epoch,
+        family_name: paired.family_name.clone(),
+        ..Secrets::default()
+    };
+    println!("  │");
+    murmur_state::config::provision(&cfg, &secrets)?;
+    println!("  │");
+    println!(
+        "  {} joined the family as {}  {}",
+        p.green("✓"),
+        p.bold(name),
+        p.dim(paired.device_id.to_string()),
+    );
+    if let Some(fam) = paired.family_name.as_deref().filter(|f| !f.is_empty()) {
+        println!("  {} family  {}", p.dim("·"), p.accent(fam));
+    }
+    daemon_setup(p);
+    Ok(())
+}
+
+/// After provision: unit install + start — the difference between
+/// "you're in" and "you're in, now go read systemd docs".
+fn daemon_setup(p: &Paint) {
+    match murmur_state::install::install_user_unit() {
+        Ok(()) => println!("  {} daemon registered with your session", p.green("✓")),
+        Err(e) => {
+            println!("  {} daemon unit not installed: {e:#}", p.yellow("!"));
+            println!("  {}", p.dim("run `murmurd run` manually or install the unit later"));
+            return;
+        }
+    }
+    if murmur_state::install::start_user_unit() {
+        println!("  {} murmurd is up — `murmurctl status` to see the family", p.green("✓"));
+    } else {
+        println!(
+            "  {}",
+            p.dim("unit starts with your next graphical session — or now: systemctl --user start murmurd")
+        );
+    }
+    println!();
+}
+
+fn cmd_found(name: Option<String>, family: Option<String>) -> anyhow::Result<()> {
+    ensure_unpaired()?;
+    let p = Paint::new();
+    banner(&p, "found a serverless family");
+    let id = murmur_state::found::found(name.clone(), family)?;
+    let name = name
+        .or_else(murmur_state::config::hostname)
+        .unwrap_or_else(|| "murmur-laptop".into());
+    println!(
+        "  {} family founded — this laptop is {}  {}",
+        p.green("✓"),
+        p.bold(name),
+        p.dim(id.to_string()),
+    );
+    println!(
+        "  {}",
+        p.dim("lan-only: no relay, devices find each other on the network")
+    );
+    println!(
+        "  {}",
+        p.dim("grow it: `murmurctl invite` here, `murmurctl join <code>` on the new device")
+    );
+    daemon_setup(&p);
+    Ok(())
+}
+
+fn cmd_rename(name: &str) -> anyhow::Result<()> {
+    let p = Paint::new();
+    let d = ask(serde_json::json!({"cmd": "rename", "name": name}))?;
+    println!(
+        "  {} renamed to {}",
+        p.green("✓"),
+        p.bold(d["name"].as_str().unwrap_or(name)),
+    );
+    Ok(())
+}
+
+// ---------- doctor / island: orchestration over sibling binaries ----------
+
+/// Resolve a sibling binary next to murmurctl or in ~/.local/bin —
+/// the same layout installers produce.
+fn sibling(name: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sib = dir.join(name);
+            if sib.exists() {
+                return Some(sib);
+            }
+        }
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(format!(".local/bin/{name}")))
+        .filter(|p| p.exists())
+}
+
+/// Run a sibling binary inheriting stdio — doctor/island output is
+/// already shaped by its owner; murmurctl just sequences the sections.
+fn run_sibling(bin: &PathBuf, args: &[&str]) -> bool {
+    match std::process::Command::new(bin).args(args).status() {
+        Ok(s) => s.success(),
+        Err(_) => false,
+    }
+}
+
+fn cmd_doctor() -> anyhow::Result<()> {
+    let p = Paint::new();
+    banner(&p, "doctor");
+    let mut trouble = false;
+
+    // 1. pairing state — cheap, local, and the most common confusion
+    println!("  {}", p.bold("pairing"));
+    if murmur_state::unpaired() {
+        println!(
+            "  {} not in a family — `murmurctl join` or `murmurctl found`",
+            p.yellow("!")
+        );
+        trouble = true;
+    } else {
+        println!("  {} config + secrets present", p.green("✓"));
+    }
+
+    // 2. daemon: socket answer is the honest aliveness check
+    println!("
+  {}", p.bold("daemon"));
+    match request(serde_json::json!({"cmd": "status"})) {
+        Ok(d) if d["ok"].as_bool() == Some(true) => {
+            let online = d["online"].as_bool() == Some(true);
+            println!("  {} murmurd answers the ctl socket", p.green("✓"));
+            if online {
+                println!("  {} mesh online", p.green("✓"));
+            } else {
+                println!("  {} mesh offline — see `murmurctl status`", p.yellow("!"));
+                trouble = true;
+            }
+        }
+        _ => {
+            println!("  {} murmurd doesn't answer — is it running?", p.red("✗"));
+            println!(
+                "  {}",
+                p.dim("systemctl --user status murmurd · journalctl --user -u murmurd -e")
+            );
+            trouble = true;
+        }
+    }
+
+    // 3. deep environment checks live in the daemon binary
+    if let Some(murmurd) = sibling("murmurd") {
+        println!("
+  {}", p.bold("environment"));
+        if !run_sibling(&murmurd, &["doctor"]) {
+            trouble = true;
+        }
+    }
+
+    // 4. island — only when installed, its absence is not a problem
+    if let Some(murmurt) = sibling("murmurt") {
+        println!("
+  {}", p.bold("island"));
+        run_sibling(&murmurt, &["doctor"]);
+    }
+
+    println!();
+    if trouble {
+        println!("  {}", p.yellow("some checks need attention ↑"));
+    } else {
+        println!("  {}", p.green("all good"));
+    }
+    println!();
+    Ok(())
+}
+
+fn cmd_island(op: Option<IslandOp>) -> anyhow::Result<()> {
+    let p = Paint::new();
+    let Some(murmurt) = sibling("murmurt") else {
+        anyhow::bail!(
+            "murmurt binary not found next to murmurctl or in ~/.local/bin — \
+             reinstall murmur or run `murmurctl uninstall` to clean up"
+        );
+    };
+    match op {
+        None => {
+            banner(&p, "island");
+            println!(
+                "  {} the waybar widget — `murmurctl island install` to enable it",
+                p.dim("·")
+            );
+            println!(
+                "  {} {}",
+                p.dim("·"),
+                p.dim("`murmurctl island doctor` checks a live waybar setup")
+            );
+            println!();
+            Ok(())
+        }
+        Some(IslandOp::Install) => {
+            if run_sibling(&murmurt, &["install"]) {
+                Ok(())
+            } else {
+                anyhow::bail!("island install failed")
+            }
+        }
+        Some(IslandOp::Uninstall) => {
+            if run_sibling(&murmurt, &["uninstall"]) {
+                Ok(())
+            } else {
+                anyhow::bail!("island uninstall failed")
+            }
+        }
+        Some(IslandOp::Doctor) => {
+            if run_sibling(&murmurt, &["doctor"]) {
+                Ok(())
+            } else {
+                anyhow::bail!("island doctor found problems")
+            }
+        }
+    }
 }
 
 fn cmd_invite() -> anyhow::Result<()> {
@@ -505,7 +1048,7 @@ fn cmd_invite() -> anyhow::Result<()> {
             println!(
                 "  {}",
                 p.dim(format!(
-                    "laptop: murmurd join --server {server} --code {short}"
+                    "laptop: murmurctl join {short} --server {server}"
                 ))
             );
         } else {
@@ -522,13 +1065,13 @@ fn cmd_invite() -> anyhow::Result<()> {
             );
             println!(
                 "  {}",
-                p.dim(format!("laptop: murmurd join --code {short}"))
+                p.dim(format!("laptop: murmurctl join {short}"))
             );
             // Beacon-free fallback for wi-fi that isolates clients or
             // subnets where broadcast can't pass.
             println!(
                 "  {}",
-                p.dim(format!("        or direct: murmurd join --code {short} --server {server}"))
+                p.dim(format!("        or direct: murmurctl join {short} --server {server}"))
             );
         }
     }
@@ -563,7 +1106,7 @@ fn wait_and_walk(p: &Paint, only: Option<&str>) -> anyhow::Result<()> {
     let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let animate = std::io::stdout().is_terminal();
     let mut i = 0;
-    println!("  {}", p.dim("ctrl-c finishes later with `murmurctl pair`"));
+    println!("  {}", p.dim("ctrl-c abandons this invite — `murmurctl invite` starts a fresh one"));
     if !animate {
         println!("  {}", p.dim("waiting for the device to scan or type the code…"));
     }
@@ -646,42 +1189,6 @@ fn wait_and_walk(p: &Paint, only: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_pair() -> anyhow::Result<()> {
-    let p = Paint::new();
-    if std::io::stdout().is_terminal() {
-        let d = ask(serde_json::json!({"cmd": "pair"}))?;
-        if d["pending"].as_array().is_none_or(|a| a.is_empty()) {
-            println!(
-                "  {}",
-                p.dim("no pending pairings — the device must scan or type the code first"),
-            );
-            println!("  {}", p.dim("need an invite?  murmurctl invite"));
-            return Ok(());
-        }
-        return wait_and_walk(&p, None);
-    }
-    let d = ask(serde_json::json!({"cmd": "pair"}))?;
-    let pending = d["pending"].as_array().cloned().unwrap_or_default();
-    if pending.is_empty() {
-        println!("{}", p.dim("no pending pairings"));
-        return Ok(());
-    }
-    for x in &pending {
-        println!(
-            "  {}  {}  code {}",
-            p.bold(x["session"].as_str().unwrap_or("?")),
-            x["name"].as_str().unwrap_or("?"),
-            p.yellow(x["sas"].as_str().unwrap_or("?")),
-        );
-    }
-    println!(
-        "\n  {}\n  {}",
-        p.dim("murmurctl pair accept  <session>  — shares our pubkey, shows the code on both ends"),
-        p.dim("murmurctl pair confirm <session>  — after the codes match on screen"),
-    );
-    Ok(())
-}
-
 fn main() -> anyhow::Result<()> {
     // `murmurctl devices | head` must exit quietly, not panic on EPIPE.
     unsafe {
@@ -695,7 +1202,14 @@ fn main() -> anyhow::Result<()> {
     }
     let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
-        print_help(&Paint::new());
+        // Bare murmurctl IS status — the most-run command costs zero
+        // keystrokes. Discovery lives behind --help.
+        let r = cmd_status();
+        if let Err(e) = r {
+            let code = exit_code(&e);
+            eprintln!("error: {e:#}");
+            std::process::exit(code);
+        }
         return Ok(());
     };
     let r = dispatch(cmd);
@@ -711,16 +1225,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
     match cmd {
         Cmd::Status => cmd_status(),
         Cmd::Devices { all } => cmd_devices(all),
-        Cmd::Revoke { device_id } => {
-            match ask(serde_json::json!({"cmd": "revoke", "device_id": device_id})) {
-                Ok(_) => println!("{device_id} revoked — live connection dropped"),
-                Err(e) => anyhow::bail!(
-                    "{e}\n  devices can only self-revoke over the wire — \
-                     kick others from the relay host: `murmurs revoke --id {device_id}`"
-                ),
-            }
-            Ok(())
-        }
+        Cmd::Kick { device } => cmd_kick(device),
+        Cmd::Leave { yes } => cmd_leave(yes),
         Cmd::Invite => cmd_invite(),
         Cmd::Rotate => {
             let d = ask(serde_json::json!({"cmd": "rotate"}))?;
@@ -732,32 +1238,11 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Cmd::Pair { op: None } => cmd_pair(),
-        Cmd::Pair {
-            op: Some(PairOp::Accept { session }),
-        } => {
-            ask(serde_json::json!({"cmd": "pair_accept", "session": session}))?;
-            println!("accepted — compare the codes, then `murmurctl pair confirm {session}`");
-            Ok(())
-        }
-        Cmd::Pair {
-            op: Some(PairOp::Confirm { session }),
-        } => {
-            let d = ask(serde_json::json!({"cmd": "pair_confirm", "session": session}))?;
-            println!(
-                "paired — new device {}",
-                d["device_id"].as_str().unwrap_or("?")
-            );
-            Ok(())
-        }
-        Cmd::Send => {
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
-            let msg: serde_json::Value =
-                serde_json::from_str(buf.trim()).context("send expects a Message JSON on stdin")?;
-            ask(serde_json::json!({"cmd": "send", "msg_json": msg}))?;
-            Ok(())
-        }
+        Cmd::Join { code, server, name } => cmd_join(&code, server, name),
+        Cmd::Found { name, family } => cmd_found(name, family),
+        Cmd::Rename { name } => cmd_rename(&name),
+        Cmd::Doctor => cmd_doctor(),
+        Cmd::Island { op } => cmd_island(op),
         Cmd::Screen => {
             // Toggle semantics for the island widget: if a viewer window
             // is already open, this click closes it — and ONLY the window.

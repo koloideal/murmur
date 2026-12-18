@@ -43,7 +43,7 @@ notifications, MPRIS2, systemd user units и failover на уровне прот
    Инсталлер интерактивно проведёт пейринг. Затем:
 
    ```shell
-   systemctl --user start murmurd && murmurd doctor
+   murmurctl doctor   # пейринг сам ставит и запускает демона
    ```
 
 3. **Телефон** — скачайте `murmur-android.apk` из
@@ -100,7 +100,7 @@ Wi-Fi или смена адреса не требуют ручного пере
 
 * **wlroots-композиторы и KDE Plasma** — полная поддержка буфера обмена и
   presence. В GNOME нужных протоколов нет: clipboard и idle detection будут
-  недоступны, остальное работает. `murmurd doctor` точно покажет, что умеет
+  недоступны, остальное работает. `murmurctl doctor` точно покажет, что умеет
   ваша сессия.
 * **Waybar island — Hyprland-first.** Сами waybar/swaync портируемы, но
   позиционирование popup и hover-хоткеи говорят через `hyprctl`.

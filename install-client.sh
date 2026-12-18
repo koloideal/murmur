@@ -229,13 +229,13 @@ box() {
 hint_box() {
     box "${B}installed${R0}" \
         "" \
-        "join later:   ${B}murmurd join --code INVITE-OR-XXXX-XXXX${R0}" \
+        "join later:   ${B}murmurctl join INVITE-OR-XXXX-XXXX${R0}" \
         "              relay code → --server wss://DOMAIN" \
         "              broadcast blocked → --server INVITER-IP" \
-        "or found one: ${B}murmurd init --kind serverless --name THIS-HOST${R0}" \
+        "or found one: ${B}murmurctl found --name THIS-HOST${R0}" \
         "              (lan only — no relay, ever)" \
         "" \
-        "then:  ${B}systemctl --user start murmurd${R0}   and   ${B}murmurd doctor${R0}"
+        "provisioning installs + starts the daemon itself — then: ${B}murmurctl doctor${R0}"
 }
 
 banner
@@ -478,9 +478,9 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
             box "${B}island installed${R0}" \
                 "" \
                 "verify the runtime deps:" \
-                "  ${D2}murmurt doctor${R0}" \
+                "  ${D2}murmurctl island doctor${R0}" \
                 "remove it cleanly:" \
-                "  ${D2}murmurt uninstall${R0}"
+                "  ${D2}murmurctl island uninstall${R0}"
         fi
     fi
 fi
@@ -515,7 +515,7 @@ post_pair() {
 # ---- join: args beat questions beat the hint box
 if [ $# -gt 0 ]; then
     # --serverless founds a lan-only family here — recognized anywhere in
-    # the args, the rest (--name, --family) go straight to `murmurd init`.
+    # the args, the rest (--name, --family) go straight to `murmurctl found`.
     serverless=no; _nargs=$#
     for a in "$@"; do
         case "$a" in
@@ -525,7 +525,7 @@ if [ $# -gt 0 ]; then
     done
     shift "$_nargs"
     if [ "$serverless" = yes ]; then
-        "$BIN/murmurd" init --kind serverless "$@" || die "init failed"
+        "$BIN/murmurctl" found "$@" || die "found failed"
         post_pair "you founded a family"
         exit 0
     fi
@@ -545,12 +545,24 @@ if [ $# -gt 0 ]; then
         prev=$a
     done
     echo
-    # murmurd's SAS prompt reads stdin — hand it the real terminal,
-    # not the exhausted curl pipe.
+    # translate --code/--server into murmurctl's positional shape;
+    # its SAS prompt reads /dev/tty itself.
+    CODE=""; SERVER=""; NAME=""; prev=""
+    for a in "$@"; do
+        case "$prev" in
+            --code) CODE="$a" ;;
+            --server) SERVER="$a" ;;
+            --name) NAME="$a" ;;
+        esac
+        prev=$a
+    done
+    set --
+    [ -n "$SERVER" ] && set -- "$@" --server "$SERVER"
+    [ -n "$NAME" ] && set -- "$@" --name "$NAME"
     if have_tty; then
-        "$BIN/murmurd" join "$@" < /dev/tty || die "pairing failed"
+        "$BIN/murmurctl" join "$CODE" "$@" < /dev/tty || die "pairing failed"
     else
-        "$BIN/murmurd" join "$@" || die "pairing failed"
+        "$BIN/murmurctl" join "$CODE" "$@" || die "pairing failed"
     fi
     post_pair
     exit 0
@@ -580,9 +592,9 @@ if have_tty && askyn y "start a new family on this machine? (no — I'm joining 
     NAME=$(ask "" "$(uname -n)" "device name")
     FAMN=$(ask "" "" "family name (optional)")
     if [ -n "$FAMN" ]; then
-        "$BIN/murmurd" init --kind serverless --name "$NAME" --family "$FAMN" < /dev/tty || die "init failed"
+        "$BIN/murmurctl" found --name "$NAME" --family "$FAMN" < /dev/tty || die "found failed"
     else
-        "$BIN/murmurd" init --kind serverless --name "$NAME" < /dev/tty || die "init failed"
+        "$BIN/murmurctl" found --name "$NAME" < /dev/tty || die "found failed"
     fi
     ok "lan-only family — no relay, no accounts, devices find each other on one network"
     post_pair "you founded a family"
@@ -599,12 +611,12 @@ if have_tty && askyn y "got an invite or code from your family? (murmurctl invit
             [A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]-[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9])
                 SERVER=$(ask v_url "" "relay URL or inviter ip[:port] — wss://domain / ws://ip:port (empty = serverless, find on LAN)")
                 if [ -n "$SERVER" ]; then
-                    "$BIN/murmurd" join --server "$SERVER" --code "$CODE" < /dev/tty || die "pairing failed"
+                    "$BIN/murmurctl" join "$CODE" --server "$SERVER" < /dev/tty || die "pairing failed"
                 else
-                    "$BIN/murmurd" join --code "$CODE" < /dev/tty || die "pairing failed"
+                    "$BIN/murmurctl" join "$CODE" < /dev/tty || die "pairing failed"
                 fi ;;
             *)
-                "$BIN/murmurd" join --code "$CODE" < /dev/tty || die "pairing failed" ;;
+                "$BIN/murmurctl" join "$CODE" < /dev/tty || die "pairing failed" ;;
         esac
         post_pair
         exit 0

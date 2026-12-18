@@ -8,7 +8,6 @@ mod config;
 mod conn;
 mod ctl;
 mod feature;
-mod install;
 mod keyring;
 mod links;
 mod lan;
@@ -25,7 +24,6 @@ mod usbwatch;
 mod wlclip;
 mod wlidle;
 
-use anyhow::Context;
 use feature::{Feature, Hub};
 use state::Shared;
 use std::sync::Arc;
@@ -64,12 +62,6 @@ async fn main() {
 fn usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "run" => "usage: murmurd run\nrun the daemon in the foreground (systemd does this for you)",
-        "init" => "usage: murmurd init [--kind serverless] [--name NAME] [--family NAME]\n\
-                   \x20      murmurd init --kind serverful --server URL --device-id ID --token HEX [--name NAME]\n\
-                   found a lan-only family on this machine, or provision relay-issued credentials\n\
-                   (--kind defaults to serverful when --server is given, serverless otherwise)",
-        "join" | "pair" => "usage: murmurd join --code INVITE|XXXX-XXXX [--server URL|IP[:PORT]] [--name NAME]\n\
-                            join a family with an invite from `murmurctl invite` on a member",
         "install" => "usage: murmurd install\nwrite + enable the systemd user unit",
         "doctor" => "usage: murmurd doctor\ncheck config, secrets, unit, wayland and relay",
         "completions" => "usage: murmurd completions bash|zsh|fish",
@@ -111,10 +103,7 @@ async fn real_main() -> anyhow::Result<()> {
     }
     match first {
         Some("run") => {}
-        Some("init") => return config::init(&args[1..]),
-        // `pair` stays a hidden alias — old invites and scripts print it.
-        Some("join") | Some("pair") => return pair_join(&args[1..]).await,
-        Some("install") => return install::install_user_unit(),
+        Some("install") => return murmur_state::install::install_user_unit(),
         Some("doctor") => return doctor().await,
         Some("completions") => return print_completions(args.get(1).map(String::as_str)),
         Some(other) => anyhow::bail!("unknown command {other:?} — try `murmurd --help`"),
@@ -134,7 +123,7 @@ async fn real_main() -> anyhow::Result<()> {
             // First-run and half-provisioned states are operational
             // errors. Print the way forward, not an anyhow backtrace.
             eprintln!("cannot load config: {e:#}");
-            eprintln!("provision first: `murmurd join --code …` or `murmurd init`");
+            eprintln!("provision first: `murmurctl join --code …` or `murmurctl found`");
             std::process::exit(2);
         }
     };
@@ -142,7 +131,7 @@ async fn real_main() -> anyhow::Result<()> {
         Ok(secrets) => secrets,
         Err(e) => {
             eprintln!("cannot load secrets: {e:#}");
-            eprintln!("this device is not in a family yet — pair it or run `murmurd init`");
+            eprintln!("this device is not in a family yet: `murmurctl join --code …` or `murmurctl found`");
             std::process::exit(2);
         }
     };
@@ -235,13 +224,13 @@ async fn doctor() -> anyhow::Result<()> {
                     c.family_kind,
                     c.name,
                 ),
-                "config.toml missing or server_url is not ws(s):// — run `murmurd join` or `murmurd init`",
+                "config.toml missing or server_url is not ws(s):// — provision first: `murmurctl join` or `murmurctl found`",
             );
         }
         None => ok(
             false,
             String::new(),
-            "no config.toml — provision first: `murmurd join --code …` or `murmurd init`",
+            "no config.toml — provision first: `murmurctl join --code …` or `murmurctl found`",
         ),
     }
 
@@ -356,51 +345,6 @@ async fn doctor() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `murmurd join --code <invite> [--name X]` — join the family through an
-/// invite issued by `murmurctl invite` on an existing device.
-async fn pair_join(args: &[String]) -> anyhow::Result<()> {
-    fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .map(String::as_str)
-    }
-    let code = flag(args, "--code")
-        .context("usage: murmurd join --code CODE [--server URL] [--name NAME]")?;
-    let server = flag(args, "--server").map(str::to_owned);
-    let name = flag(args, "--name")
-        .map(str::to_owned)
-        .or_else(config::hostname)
-        .unwrap_or_else(|| "murmur-laptop".into());
-
-    let paired = pair::join(code, &name, server.as_deref()).await?;
-    let cfg = config::Config {
-        family_kind: paired.kind,
-        server_url: paired.server_url,
-        name,
-        lan_seeds: paired
-            .seed
-            .map(|(id, ip)| vec![format!("{id}@{ip}")])
-            .unwrap_or_default(),
-        ..config::Config::default()
-    };
-    let secrets = config::Secrets {
-        device_id: paired.device_id.to_string(),
-        auth_token_hex: paired.token_hex,
-        family_key_hex: paired.family_key_hex,
-        key_epoch: paired.key_epoch,
-        family_name: paired.family_name,
-        ..config::Secrets::default()
-    };
-    config::provision(&cfg, &secrets)?;
-    eprintln!("  │");
-    eprintln!("  ✓ paired as {}", paired.device_id);
-    if let Err(e) = install::install_user_unit() {
-        eprintln!("  ! unit install skipped: {e:#} — start murmurd manually");
-    }
-    Ok(())
-}
-
 // ---------- pretty help (same banner as the installers) ----------
 
 fn print_help() {
@@ -422,8 +366,6 @@ fn print_help() {
     println!();
     let rows: &[(&str, &str)] = &[
         ("murmurd run", "run the daemon"),
-        ("murmurd init", "found a family (lan-only) or provision relay creds"),
-        ("murmurd join", "join via invite code"),
         ("murmurd install", "systemd user unit"),
         ("murmurd doctor", "check config + relay"),
         ("murmurd completions", "shell completions on stdout"),
@@ -448,8 +390,6 @@ _murmurd() {
   local -a cmds
   cmds=(
     'run:run the daemon'
-    'init:found a family or provision relay creds'
-    'join:join via invite code'
     'install:systemd user unit'
     'doctor:check config + relay'
     'completions:shell completions on stdout'
@@ -458,8 +398,6 @@ _murmurd() {
     _describe 'command' cmds
   else
     case $words[2] in
-      init) _arguments '--server[relay url]:url:' '--name[device name]:name:' '--kind[family kind]:kind:(serverful serverless)' '--device-id[relay-issued device id]:id:' '--token[relay-issued auth token]:token:' '--family[family display name]:name:' ;;
-      join|pair) _arguments '--server[relay url]:url:' '--code[invite code]:code:' '--name[device name]:name:' ;;
       completions) _arguments '1:shell:(bash zsh fish)' ;;
     esac
   fi
@@ -467,42 +405,23 @@ _murmurd() {
 _murmurd "$@"
 "#,
         "bash" => r#"_murmurd() {
-  local cur prev cmds
+  local cur cmds
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
-  cmds="run init join install doctor completions"
+  cmds="run install doctor completions"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=($(compgen -W "$cmds" -- "$cur"))
   elif [ "${COMP_WORDS[1]}" = "completions" ]; then
     COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur"))
-  elif [ "${COMP_WORDS[1]}" = "init" ]; then
-    case "$prev" in
-      murmurd|init) COMPREPLY=($(compgen -W "--server --name --kind --device-id --token --family" -- "$cur")) ;;
-    esac
-  elif [ "${COMP_WORDS[1]}" = "join" ] || [ "${COMP_WORDS[1]}" = "pair" ]; then
-    case "$prev" in
-      murmurd|join|pair) COMPREPLY=($(compgen -W "--server --code --name" -- "$cur")) ;;
-    esac
   fi
 }
 complete -F _murmurd murmurd
 "#,
         "fish" => r#"complete -c murmurd -n '__fish_use_subcommand' -a run -d 'run the daemon'
-complete -c murmurd -n '__fish_use_subcommand' -a init -d 'found a family or provision relay creds'
-complete -c murmurd -n '__fish_use_subcommand' -a join -d 'join via invite code'
 complete -c murmurd -n '__fish_use_subcommand' -a install -d 'systemd user unit'
 complete -c murmurd -n '__fish_use_subcommand' -a doctor -d 'check config + relay'
 complete -c murmurd -n '__fish_use_subcommand' -a completions -d 'shell completions on stdout'
 complete -c murmurd -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
-complete -c murmurd -n '__fish_seen_subcommand_from init' -l server -d 'relay url'
-complete -c murmurd -n '__fish_seen_subcommand_from init' -l name -d 'device name'
-complete -c murmurd -n '__fish_seen_subcommand_from init' -l kind -a 'serverful serverless'
-complete -c murmurd -n '__fish_seen_subcommand_from init' -l device-id -d 'relay-issued device id'
-complete -c murmurd -n '__fish_seen_subcommand_from init' -l token -d 'relay-issued auth token'
-complete -c murmurd -n '__fish_seen_subcommand_from init' -l family -d 'family display name'
-complete -c murmurd -n '__fish_seen_subcommand_from join' -l server -d 'relay url or inviter ip'
-complete -c murmurd -n '__fish_seen_subcommand_from join' -l code -d 'invite code'
-complete -c murmurd -n '__fish_seen_subcommand_from join' -l name -d 'device name'
 "#,
         other => anyhow::bail!("unknown shell {other:?} — bash|zsh|fish"),
     };

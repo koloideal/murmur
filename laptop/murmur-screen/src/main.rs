@@ -180,6 +180,10 @@ fn main() -> anyhow::Result<()> {
     // Phone said "capture ended" — the ui drops back to the start
     // screen instead of freezing on the last decoded frame.
     let stream_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Phones in the family as the daemon's roster knows it — the
+    // connect-time family message carries it; a missing phone makes
+    // the "start mirroring" button a lie, so the idle ui hides it.
+    let family_phones = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     // The decode thread needs to wake the ui the moment a frame lands —
     // otherwise a frame arriving right after a repaint waits out the
     // whole 16ms repaint tick of pure latency. egui::Context is created
@@ -218,6 +222,7 @@ fn main() -> anyhow::Result<()> {
     {
         let geometry = geometry.clone();
         let stream_end = stream_end.clone();
+        let family_phones = family_phones.clone();
         let wire_depth = wire_depth.clone();
         std::thread::spawn(move || {
             // Length-prefixed framing, demux by magic: binary media is
@@ -257,6 +262,11 @@ fn main() -> anyhow::Result<()> {
                     }
                     "end" => {
                         stream_end.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    "family" => {
+                        if let Some(n) = v["phones"].as_u64() {
+                            family_phones.store(n, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     _ => {}
                 }
@@ -551,6 +561,7 @@ fn main() -> anyhow::Result<()> {
                 pool_tx,
                 render_depth,
                 stream_end,
+                family_phones,
                 ui_wake: ui_wake.clone(),
                 writer,
                 geometry,
@@ -595,6 +606,7 @@ struct ScreenApp {
     pool_tx: mpsc::Sender<Vec<u8>>,
     render_depth: Arc<std::sync::atomic::AtomicUsize>,
     stream_end: Arc<std::sync::atomic::AtomicBool>,
+    family_phones: Arc<std::sync::atomic::AtomicU64>,
     ui_wake: Arc<std::sync::Mutex<Option<egui::Context>>>,
     writer: Arc<Mutex<UnixStream>>,
     geometry: Arc<Mutex<Geometry>>,
@@ -931,27 +943,43 @@ impl eframe::App for ScreenApp {
                                 .color(gb::FG1),
                         );
                         ui.add_space(22.0);
-                        ui.spacing_mut().button_padding = egui::vec2(22.0, 12.0);
-                        let start = ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("start mirroring")
-                                    .font(unbounded(13.0))
-                                    .color(gb::BG0H),
-                            )
-                            .fill(gb::YELLOW)
-                            .rounding(egui::Rounding::same(10)),
-                        );
-                        if start.clicked() {
-                            self.send(json!({"type": "request"}));
+                        let phones = self
+                            .family_phones
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        if phones == 0 {
+                            // No phone in the family — a request would go
+                            // nowhere, so the button doesn't exist. Two
+                            // laptops mirror nothing at each other.
+                            ui.label(
+                                egui::RichText::new(
+                                    "no phone in the family —\nmirroring starts on a phone",
+                                )
+                                .size(12.0)
+                                .color(gb::GRAY),
+                            );
+                        } else {
+                            ui.spacing_mut().button_padding = egui::vec2(22.0, 12.0);
+                            let start = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("start mirroring")
+                                        .font(unbounded(13.0))
+                                        .color(gb::BG0H),
+                                )
+                                .fill(gb::YELLOW)
+                                .rounding(egui::Rounding::same(10)),
+                            );
+                            if start.clicked() {
+                                self.send(json!({"type": "request"}));
+                            }
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "the phone asks its per-session capture consent —\nconfirm it there, video appears here",
+                                )
+                                .size(12.0)
+                                .color(gb::GRAY),
+                            );
                         }
-                        ui.add_space(14.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "the phone asks its per-session capture consent —\nconfirm it there, video appears here",
-                            )
-                            .size(12.0)
-                            .color(gb::GRAY),
-                        );
                         },
                     );
                 });

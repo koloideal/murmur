@@ -1,4 +1,4 @@
-//! User-unit install: after `init`/`pair` provisioning, murmurd registers
+//! User-unit install: after join/found provisioning, murmurd registers
 //! itself with the session's systemd — `graphical-session.target` so it
 //! only lives inside a Wayland session (where its adapters can work).
 //! Non-fatal: provisioning must succeed even on exotic setups.
@@ -9,7 +9,9 @@ use std::path::PathBuf;
 /// Write `~/.config/systemd/user/murmurd.service` and enable it (not
 /// `--now`: the caller may be provisioning outside a graphical session).
 pub fn install_user_unit() -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?.display().to_string();
+    let exe = murmurd_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "murmurd".into());
     let unit = format!(
         "[Unit]\n\
          Description=murmur laptop daemon\n\
@@ -37,9 +39,36 @@ pub fn install_user_unit() -> anyhow::Result<()> {
     let _ = run("systemctl", &["--user", "daemon-reload"]);
     run("systemctl", &["--user", "enable", "murmurd.service"])
         .context("systemctl --user enable")?;
-    eprintln!("  › unit installed — starts with the graphical session:");
-    eprintln!("      systemctl --user start murmurd");
     Ok(())
+}
+
+/// Where the daemon binary lives: next to the current exe first
+/// (installers drop all binaries into one dir), then the canonical
+/// ~/.local/bin, then a bare name — systemd resolves it at start time,
+/// and `doctor` flags a missing one.
+fn murmurd_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if let Some(dir) = exe.parent() {
+        let sib = dir.join("murmurd");
+        if sib.exists() {
+            return Some(sib);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let canon = home.join(".local/bin/murmurd");
+    canon.exists().then_some(canon)
+}
+
+/// Best-effort daemon start right after provisioning — the difference
+/// between "joined, done" and "joined, now go read about systemd".
+/// Returns true when the daemon is active afterwards.
+pub fn start_user_unit() -> bool {
+    let ok = run("systemctl", &["--user", "start", "murmurd.service"]).is_ok();
+    ok && std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "murmurd.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn run(cmd: &str, args: &[&str]) -> anyhow::Result<()> {

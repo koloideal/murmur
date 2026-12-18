@@ -88,12 +88,12 @@ The `?` button opens a cheat sheet of what murmur does:
 ## More laptops
 
 Same flow without the phone: `murmurctl invite` on any member, then
-`murmurd join --code XXXX-XXXX` on the new machine, confirm the SAS
-with `murmurctl pair`. Details: [murmurctl.md](murmurctl.md).
+`murmurctl join XXXX-XXXX` on the new machine — the invite walkthrough
+confirms the SAS interactively. Details: [murmurctl.md](murmurctl.md).
 
 ## What's next
 
 - what the app does in the background, its permissions and the quick
   settings tile: [android.md](android.md)
-- if anything is offline or misbehaving: `murmurd doctor` on the laptop —
+- if anything is offline or misbehaving: `murmurctl doctor` on the laptop —
   [murmurd.md](murmurd.md)

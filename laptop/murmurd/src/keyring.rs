@@ -168,7 +168,7 @@ impl Shared {
             &Message::Identity {
                 pub_b64: self.identity.public_b64(),
                 kind: DeviceKind::Laptop,
-                name: Some(self.cfg.name.clone()),
+                name: Some(self.name.read().expect("poison").clone()),
                 caps: LAPTOP_CAPS.iter().map(|s| s.to_string()).collect(),
             },
         );
@@ -236,7 +236,7 @@ impl Shared {
             &Message::Identity {
                 pub_b64: self.identity.public_b64(),
                 kind: DeviceKind::Laptop,
-                name: Some(self.cfg.name.clone()),
+                name: Some(self.name.read().expect("poison").clone()),
                 caps: LAPTOP_CAPS.iter().map(|s| s.to_string()).collect(),
             },
         );

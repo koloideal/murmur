@@ -398,7 +398,21 @@ fn spawn_client(
         let (mut r, mut w) = stream.into_split();
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(VIEWER_QUEUE);
         let gen_id = bus.attach(tx);
-        let replay = bus.replay();
+        // Family shape first, before any replay: the viewer decides
+        // whether its "start mirroring" button can even mean something
+        // — with zero phones in the roster a request goes nowhere, and
+        // a button that can't work is a lie in the ui.
+        let phones = shared
+            .roster
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| m.kind == murmur_proto::DeviceKind::Phone)
+            .count();
+        let mut replay = vec![
+            json!({"type": "family", "phones": phones}).to_string().into_bytes()
+        ];
+        replay.extend(bus.replay());
         let bus_w = bus.clone();
         let writer = tokio::spawn(async move {
             // Every frame on the socket is length-prefixed — replay and

@@ -38,13 +38,17 @@ auth token, revocation bit). Admin operations go over a local admin
 socket — see `murmurs --help`:
 
 ```
-murmurs list-devices     list registered devices
-murmurs revoke --id X    kill the live connection, flip the revoke bit
+murmurs status          live overview: uptime, online members, open invites
+murmurs devices         the registry table
+murmurs kick <name|id>  drop the connection, flip the revoke bit
+murmurs bootstrap-code  the first-device join code (while the family is empty)
 ```
 
-Revocation is immediate: the connection drops and the token never
-authenticates again. Family-key rotation after a revocation is driven
-from any member laptop: `murmurctl rotate`.
+Kicking is immediate: the connection drops and the token never
+authenticates again. Members then rotate the family key automatically.
+Day-to-day kicks don't need the relay host at all — any member can
+`murmurctl kick` over the wire; `murmurs kick` is the operator's
+override when no member is at hand.
 
 ## What it sees / never sees
 

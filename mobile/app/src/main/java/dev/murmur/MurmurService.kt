@@ -521,7 +521,13 @@ class MurmurService : Service() {
     fun pushClipboard(text: String) {
         android.util.Log.d("MurmurService", "pushClipboard len=${text.length} enabled=${secrets.clipEnabled} send=${secrets.clipSend}")
         if (!secrets.clipEnabled || !secrets.clipSend) return
-        dev.murmur.core.EventPulses.emit(dev.murmur.core.PulseKind.CLIP)
+        // The wave pulse means "the family received this" — offline the
+        // frame drops into dead channels and nothing arrives, so the
+        // pulse would be a lie. Truth-point: a live transport exists.
+        val st = status.value
+        if (st.relay == dev.murmur.core.Relay.State.ONLINE || st.lanPeers.isNotEmpty()) {
+            dev.murmur.core.EventPulses.emit(dev.murmur.core.PulseKind.CLIP)
+        }
         send(
             Msg.Clipboard(
                 origin = secrets.deviceId!!,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["murmurd", "murmurctl", "murmurt", "murmur-screen"]
+members = ["murmurd", "murmurctl", "murmurt", "murmur-screen", "murmur-state"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,7 @@ version = "0.5.6"
 
 [workspace.dependencies]
 murmur-proto = { path = "../shared/proto" }
+murmur-state = { path = "murmur-state" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

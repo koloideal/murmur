@@ -100,6 +100,13 @@ pub struct Shared {
     pub online: AtomicBool,
     /// The relay said this device is revoked / unknown.
     pub revoked: AtomicBool,
+    /// Display name — mutable at runtime via `murmurctl rename`
+    /// (cfg is immutable after boot; this is the live copy).
+    pub name: RwLock<String>,
+    /// `murmurctl leave` answered — wipe local state and exit(0) after
+    /// the ctl reply is written. The unit's ConditionPathExists then
+    /// keeps it dead: leaving a family is not uninstalling.
+    pub leave_requested: AtomicBool,
     /// Peers (or the relay) seen speaking another protocol version —
     /// surfaced in `murmurctl status` so a version-skewed family shows
     /// as "peer X speaks v2" instead of going silently deaf.
@@ -116,7 +123,9 @@ impl Shared {
     ) -> anyhow::Result<Self> {
         let (ctl_events, _) = broadcast::channel(64);
         let identity = crate::keyring::load_identity(&mut secrets)?;
+        let boot_name = cfg.name.clone();
         Ok(Self {
+            name: RwLock::new(boot_name),
             id: secrets.device_id()?,
             keys: RwLock::new(Keyring::load(&secrets)?),
             family_name: Mutex::new(secrets.family_name.clone()),
@@ -143,7 +152,16 @@ impl Shared {
             last_clip: Mutex::new(None),
             feature_status: RwLock::new(Vec::new()),
             lan_dropped: Mutex::new(HashMap::new()),
-            lan_addrs: Mutex::new(load_lan_addrs()),
+            lan_addrs: Mutex::new({
+                // Drop entries for devices the roster doesn't know
+                // (revoked, left) — redialing their stale addresses
+                // hammers unrelated hosts that happen to reuse the IP.
+                let roster = crate::keyring::load_roster();
+                load_lan_addrs()
+                    .into_iter()
+                    .filter(|(id, _)| roster.iter().any(|(rid, _)| rid == id))
+                    .collect()
+            }),
             lan_dial,
             seen: Mutex::new(Seen::default()),
             last_frame: Mutex::new(HashMap::new()),
@@ -153,6 +171,7 @@ impl Shared {
             pair: Mutex::new(Pairing::default()),
             online: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
+            leave_requested: AtomicBool::new(false),
             proto_mismatch: Mutex::new(HashMap::new()),
         })
     }
@@ -266,6 +285,12 @@ impl Shared {
             .is_some_and(|ts| {
                 crate::lan::now_ms().saturating_sub(*ts) < within.as_millis() as u64
             })
+    }
+
+    /// Epoch-ms of the last valid frame heard from this device —
+    /// the status table's "last seen" column.
+    pub(crate) fn heard_ts(&self, id: &DeviceId) -> Option<u64> {
+        self.last_frame.lock().unwrap().get(id).copied()
     }
 
     /// Mesh RTT to a member off our ping's echoed ts — the `devices`

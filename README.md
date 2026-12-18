@@ -42,7 +42,7 @@ Everything installs from release binaries — no toolchains needed.
    The installer walks through pairing interactively. Then:
 
    ```shell
-   systemctl --user start murmurd && murmurd doctor
+   murmurctl doctor   # pairing already installed and started the daemon
    ```
 
 3. **Phone** — download `murmur-android.apk` from
@@ -101,7 +101,7 @@ devices.
 
 * **wlroots compositors and KDE Plasma** — full clipboard and presence support.
   GNOME does not expose the needed protocols: clipboard and idle detection are
-  unavailable, everything else works. `murmurd doctor` shows exactly what your
+  unavailable, everything else works. `murmurctl doctor` shows exactly what your
   session supports.
 * **Waybar island is Hyprland-first.** waybar/swaync themselves are portable,
   but popup positioning and hover hotkeys speak through `hyprctl`.

@@ -12,3 +12,5 @@ anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 qrcode = { version = "0.14", default-features = false }
+murmur-state = { path = "../murmur-state" }
+tokio.workspace = true

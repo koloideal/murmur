@@ -46,11 +46,11 @@ Arch/Hyprland через домашний сервер-релей. Без общ
 1. На существующем устройстве `murmurctl invite` генерирует session id и
    эфемерный X25519-ключ, выводит invite-бандл `{server_url, inviter_id,
    session}` — QR или строка. Сервер сессий не знает: матчмейкинга нет.
-2. Новое устройство (`murmurd join --code …` или скан в приложении)
+2. Новое устройство (`murmurctl join …` или скан в приложении)
    подключается `role=pair`, заявляя session как свой conn-id, генерирует
    свой эфемерный ключ и шлёт `PairHello{pubkey, name}` → inviter'у.
    Pair-коннекты изолированы: только Pair*-фреймы, только unicast.
-3. `murmurctl pair` показывает pending + `SAS = 6 цифр из
+3. Интерактивный walkthrough инвайта показывает pending + `SAS = 6 цифр из
    H(sorted pkA‖pkB ‖ sorted inviter‖session)` — симметричен, обе стороны
    считают одинаково. `pair accept` шлёт `PairAccept{pubkey}` — теперь код
    виден и на новом устройстве; человек сверяет два экрана. Сервер,
@@ -165,16 +165,16 @@ murmurd вычисляет локальное состояние:
 newline-JSON, CLI ходит туда. Файлы конфигурации/реестров — только
 persistence, а не шов (один писатель — сам демон).
 
-- `murmurs`: `add-device --name X` (bootstrap первого устройства —
-  выдаёт device_id+token), `list-devices`, `revoke --id X`. Сокет:
+- `murmurs`: `status`, `devices`, `kick <name|id>`, `bootstrap-code`
+  (код первого устройства, пока семья пуста). Сокет:
   `$XDG_RUNTIME_DIR/murmurs.sock` (`MURMUR_ADMIN_SOCK` для override).
-  Revoke убивает живой коннект мгновенно.
-- `murmurd init --server … --name … --device-id … --token …` — провижининг
-  ноута: пишет config.toml + secrets.toml (0600), семейный ключ генерится
-  локально и никогда не покидает устройства.
+  Kick убивает живой коннект мгновенно.
+- `murmurctl join` / `murmurctl found` — провижининг ноута: пишет
+  config.toml + secrets.toml (0600), ставит и запускает юнит, семейный
+  ключ генерится локально и никогда не покидает устройства.
 - `murmurctl` → `$XDG_RUNTIME_DIR/murmur.sock`: `status`, `devices`,
-  `revoke`, `invite` (QR + код), `pair` / `pair accept` / `pair confirm`,
-  `send`.
+  `kick`, `invite` (QR + код + интерактивный walkthrough accept/confirm),
+  `rename`, `rotate`, `leave`.
 - Конфиг ноута: `~/.config/murmur/config.toml` (server url, device name,
   пороги idle, denylist MIME, allowlist-политики).
 - Секреты ноута (family key, auth token):

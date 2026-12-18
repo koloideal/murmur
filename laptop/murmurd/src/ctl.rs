@@ -38,6 +38,12 @@ enum Req {
     Dial {
         addr: String,
     },
+    /// Leave the family: best-effort self-revoke over the wire, then
+    /// the caller is expected to stop (see `leave_requested` — the wipe
+    /// runs after this reply is written).
+    /// `murmurctl rename` — new display name for this device.
+    Rename { name: String },
+    Leave,
 }
 
 #[derive(Serialize)]
@@ -128,6 +134,15 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) -> anyhow::
         };
         w.write_all(serde_json::to_string(&res)?.as_bytes()).await?;
         w.write_all(b"\n").await?;
+        // `leave` answered — the caller has the reply, now honour it:
+        // wipe the family state and exit(0). Clean exit keeps systemd
+        // from restarting us, and the wiped config.toml makes the
+        // unit's ConditionPathExists skip every future session start.
+        if shared.leave_requested.load(std::sync::atomic::Ordering::Relaxed) {
+            info!("leave: wiping family state and exiting");
+            murmur_state::wipe_family_state();
+            std::process::exit(0);
+        }
     }
     Ok(())
 }
@@ -152,7 +167,7 @@ async fn dispatch(shared: &Arc<Shared>, req: Req) -> Res {
                     && !shared.lan_peers().is_empty());
             Res::ok(serde_json::json!({
                 "self": shared.id.to_string(),
-                "name": shared.cfg.name,
+                "name": shared.name.read().expect("poison").clone(),
                 "server": shared.cfg.server_url,
                 "family_kind": shared.cfg.family_kind,
                 "family_name": shared.family_name.lock().unwrap().clone(),
@@ -177,6 +192,24 @@ async fn dispatch(shared: &Arc<Shared>, req: Req) -> Res {
                 "key_epoch": shared.keys.read().unwrap().epoch,
                 "members": shared.roster.lock().unwrap().len(),
                 "presence": presence,
+                // Roster snapshot — names/kinds are local data, so the
+                // members table renders even with the mesh down.
+                "roster": shared.roster.lock().unwrap().iter()
+                    .map(|(id, m)| serde_json::json!({
+                        "id": id.to_string(),
+                        "name": m.name.clone(),
+                        "kind": m.kind,
+                    }))
+                    .collect::<Vec<_>>(),
+                // Epoch-ms of last heard frame per member — "last seen".
+                "heard_ms": shared.roster.lock().unwrap().iter()
+                    .filter_map(|(id, _)| shared.heard_ts(id).map(|ts| (id.to_string(), ts)))
+                    .collect::<std::collections::HashMap<_, _>>(),
+                // Mesh RTT (transit path) per member — the fallback
+                // column when no direct LAN link exists.
+                "mesh_rtt_ms": shared.roster.lock().unwrap().iter()
+                    .filter_map(|(id, _)| shared.heard_rtt(id).map(|ms| (id.to_string(), ms)))
+                    .collect::<std::collections::HashMap<_, _>>(),
                 // Senders seen speaking another protocol version —
                 // empty while the family is version-aligned.
                 "proto_mismatch": shared.proto_mismatch.lock().unwrap().iter()
@@ -192,7 +225,7 @@ async fn dispatch(shared: &Arc<Shared>, req: Req) -> Res {
                     shared.lan_peers().into_iter().collect();
                 let revoked = &shared.keys.read().unwrap().revoked;
                 let roster = shared.roster.lock().unwrap();
-                let devices: Vec<_> = roster
+                let mut devices: Vec<serde_json::Value> = roster
                     .iter()
                     .map(|(id, m)| {
                         // Reachable = a live link, or the mesh heard a
@@ -214,6 +247,16 @@ async fn dispatch(shared: &Arc<Shared>, req: Req) -> Res {
                         })
                     })
                     .collect();
+                // The roster pins others — self belongs in the family
+                // list too, or "devices" reads as if you're not in it.
+                devices.push(serde_json::json!({
+                    "device_id": shared.id.to_string(),
+                    "name": shared.name.read().expect("poison").clone(),
+                    "online": true,
+                    "revoked": false,
+                    "rtt_ms": serde_json::Value::Null,
+                    "kind": murmur_proto::DeviceKind::Laptop,
+                }));
                 let family = shared.family_name.lock().unwrap().clone();
                 return Res::ok(serde_json::json!({
                     "self": shared.id.to_string(),
@@ -375,6 +418,62 @@ async fn dispatch(shared: &Arc<Shared>, req: Req) -> Res {
                 }
                 Err(_) => Res::err_kind("invalid", "dial expects <ip> or <ip:port>"),
             }
+        }
+        Req::Rename { name } => {
+            let name = name.trim().to_string();
+            if name.is_empty() || name.len() > 64 {
+                Res::err_kind("invalid", "name must be 1-64 chars")
+            } else {
+                let mut cfg = shared.cfg.clone();
+                cfg.name = name.clone();
+                let r = (|| -> anyhow::Result<()> {
+                    cfg.save()?;
+                    *shared.name.write().expect("poison") = name.clone();
+                    // relay registry (serverful) — self-rename is honoured;
+                    // LAN gossip picks the rest up from the identity frame
+                    if shared.cfg.family_kind == murmur_proto::FamilyKind::Serverful {
+                        let id = shared.id.clone();
+                        let _ = shared.send_control(&Control::RenameDevice {
+                            device_id: id,
+                            name: name.clone(),
+                        });
+                    }
+                    shared.announce_identity();
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => Res::ok(serde_json::json!({"name": name})),
+                    Err(e) => Res::err(e),
+                }
+            }
+        }
+        Req::Leave => {
+            // Phone-parity semantics: best-effort self-revoke over the
+            // wire, then a local wipe. Serverless has no registry to
+            // tell — the entry lives in the members' rosters until one
+            // of them kicks it. Serverful offline = the same: the relay
+            // keeps the entry until someone kicks it there.
+            let revoked_on_wire = if shared.cfg.family_kind
+                == murmur_proto::FamilyKind::Serverful
+                && shared.online.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                match shared.send_control(&Control::RevokeDevice { device_id: shared.id }) {
+                    Ok(()) => {
+                        // The frame sits in the WS channel — give it a
+                        // beat to reach the wire before we pull the plug.
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            shared.leave_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            Res::ok(serde_json::json!({
+                "device_id": shared.id.to_string(),
+                "revoked_on_wire": revoked_on_wire,
+            }))
         }
     }
 }

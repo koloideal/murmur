@@ -40,7 +40,7 @@ pub async fn run(
         // of hammering the relay every minute.
         let revoked = shared.revoked.load(std::sync::atomic::Ordering::Relaxed);
         if revoked {
-            warn!("this device was revoked — re-pair it: murmurd join --code …");
+            warn!("this device was revoked — re-join it: murmurctl join --code …");
         }
         tokio::time::sleep(if revoked { REVOKED_RETRY } else { backoff }).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -60,7 +60,7 @@ async fn connect_once(
 
     let hello = serde_json::to_string(&Control::Hello {
         device_id: shared.id,
-        name: shared.cfg.name.clone(),
+        name: shared.name.read().expect("poison").clone(),
         role: HelloRole::Auth,
         token_hex: Some(shared.token_hex()),
         proto_v: Some(murmur_proto::PROTO_VERSION),

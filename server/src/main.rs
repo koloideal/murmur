@@ -15,7 +15,6 @@
 //!
 //! Commands (same binary):
 //!   murmurs                    — run the relay
-//!   murmurs add-device --name X
 //!   murmurs list-devices
 //!   murmurs revoke --id ID
 
@@ -335,6 +334,9 @@ impl Paint {
     fn red(&self, s: impl std::fmt::Display) -> String {
         self.wrap("31", s)
     }
+    fn yellow(&self, s: impl std::fmt::Display) -> String {
+        self.wrap("33", s)
+    }
     fn dim(&self, s: impl std::fmt::Display) -> String {
         self.wrap("2", s)
     }
@@ -401,7 +403,6 @@ fn admin_sock_path(args: &[String]) -> PathBuf {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum AdminReq {
-    AddDevice { name: String },
     ListDevices,
     Revoke { device_id: DeviceId },
     BootstrapCode,
@@ -437,22 +438,6 @@ async fn handle_admin(stream: UnixStream, shared: Arc<Shared>) -> anyhow::Result
 
 fn admin_dispatch(shared: &Shared, req: AdminReq) -> serde_json::Value {
     match req {
-        AdminReq::AddDevice { name } => {
-            let name_exists = shared
-                .devices
-                .lock()
-                .unwrap()
-                .values()
-                .any(|r| r.name == name && !r.revoked);
-            let id = DeviceId::random();
-            let token = murmur_proto::AuthToken::random();
-            shared.register(id, name, token.hash_hex());
-            serde_json::json!({
-                "ok": true,
-                "data": {"device_id": id.to_string(), "token": token.to_hex(),
-                         "name_exists": name_exists}
-            })
-        }
         AdminReq::ListDevices => {
             serde_json::json!({
                 "ok": true,
@@ -471,7 +456,12 @@ fn admin_dispatch(shared: &Shared, req: AdminReq) -> serde_json::Value {
                 .as_ref()
                 .map(|b| (Some(b.code.clone()), b.sas.clone()))
                 .unwrap_or((None, None));
-            serde_json::json!({"ok": true, "code": code, "sas": sas})
+            serde_json::json!({
+                "ok": true,
+                "code": code,
+                "sas": sas,
+                "public_url": *shared.public_url.lock().unwrap(),
+            })
         }
         AdminReq::Status => {
             let devices = shared.devices.lock().unwrap();
@@ -546,10 +536,9 @@ fn print_help(p: &Paint) {
         vec![String::new(), p.bold("admin").to_string()],
         vec![
             format!("  {} live overview", c("status")),
-            format!("  {} device table", c("list-devices")),
-            format!("  {} register a device", c("add-device")),
-            format!("  {} kick a device out", c("revoke")),
-            format!("  {} first-device code", c("bootstrap-code")),
+            format!("  {} family device table", c("devices")),
+            format!("  {} kick a device, by name or id", c("kick <name|id>")),
+            format!("  {} first-device join code", c("bootstrap-code")),
         ],
         vec![
             String::new(),
@@ -600,32 +589,10 @@ fn print_help(p: &Paint) {
             serve(&args[1..]).await
         }
         Some("status") => status(&args),
-        Some("add-device") => {
-            let name = flag_value(&args[1..], "--name")
-                .or_else(|| args.get(1).cloned())
-                .or_else(|| prompt_line("device name"))
-                .context("usage: murmurs add-device --name NAME")?;
-            let res = admin_req(&AdminReq::AddDevice { name }, &args)?;
-            if res["ok"].as_bool() != Some(true) {
-                bail!("{}", res["error"].as_str().unwrap_or("add-device failed"));
-            }
-            let d = &res["data"];
-            let p = Paint::new();
-            println!();
-            banner(&p, "device added");
-            println!("  id      {}", p.bold(d["device_id"].as_str().unwrap()));
-            println!("  token   {}", p.dim(d["token"].as_str().unwrap()));
-            println!("  {}", p.dim("token shown once — store it in secrets.toml on the device"));
-            if d["name_exists"].as_bool() == Some(true) {
-                println!("  {}", p.dim("heads-up: an active device already has this name"));
-            }
-            println!();
-            Ok(())
-        }
-        Some("list-devices") => {
+        Some("devices") => {
             let res = admin_req(&AdminReq::ListDevices, &args)?;
             if res["ok"].as_bool() != Some(true) {
-                bail!("{}", res["error"].as_str().unwrap_or("list-devices failed"));
+                bail!("{}", res["error"].as_str().unwrap_or("devices failed"));
             }
             let p = Paint::new();
             println!();
@@ -651,11 +618,36 @@ fn print_help(p: &Paint) {
             println!();
             Ok(())
         }
-        Some("revoke") => {
-            let id: DeviceId = flag_value(&args[1..], "--id")
+        Some("kick") => {
+            let device = flag_value(&args[1..], "--id")
                 .or_else(|| args.get(1).cloned())
-                .context("usage: murmurs revoke --id DEVICE_ID")?
-                .parse()?;
+                .context("usage: murmurs kick <name|id>")?;
+            // Name-or-id: resolve through the registry — operators think
+            // in device names, not hex.
+            let id: DeviceId = match device.parse() {
+                Ok(id) => id,
+                Err(_) => {
+                    let res = admin_req(&AdminReq::ListDevices, &args)?;
+                    let matches: Vec<&serde_json::Value> = res["data"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|d| {
+                            d["name"].as_str() == Some(device.as_str())
+                                && d["revoked"].as_bool() != Some(true)
+                        })
+                        .collect();
+                    match matches.as_slice() {
+                        [one] => one["device_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .parse()
+                            .context("bad device_id in registry")?,
+                        [] => bail!("no active device named {device:?} — `murmurs devices` to list"),
+                        _ => bail!("several devices named {device:?} — kick by id instead"),
+                    }
+                }
+            };
             let res = admin_req(&AdminReq::Revoke { device_id: id }, &args)?;
             match res["ok"].as_bool() {
                 Some(true) => {
@@ -675,14 +667,27 @@ fn print_help(p: &Paint) {
                 bail!("{}", res["error"].as_str().unwrap_or("bootstrap-code failed"));
             }
             let p = Paint::new();
+            println!();
             match res["code"].as_str() {
                 Some(c) => {
-                    println!("{}", p.bold(c));
-                    if let Some(s) = res["sas"].as_str() {
-                        println!("{}", p.dim(format!("sas: {s}  (a joiner is pairing right now)")));
+                    println!("  bootstrap code   {}", p.bold(c));
+                    let url = res["public_url"].as_str().unwrap_or("");
+                    if !url.is_empty() {
+                        println!();
+                        println!("  {}", p.dim("on the first device:"));
+                        println!("  {}", p.accent(format!("murmurctl join {c} --server {url}")));
                     }
+                    if let Some(sas) = res["sas"].as_str() {
+                        println!();
+                        println!("  {}", p.yellow(format!("sas: {sas} — a joiner is pairing right now")));
+                    }
+                    println!();
                 }
-                None => println!("{}", p.dim("no bootstrap code — the family already has devices")),
+                None => {
+                    println!("  {}", p.dim("no bootstrap code — the family already has devices"));
+                    println!("  {}", p.dim("new devices join with `murmurctl invite` on any member"));
+                    println!();
+                }
             }
             Ok(())
         }
@@ -703,9 +708,8 @@ fn usage(cmd: &str) -> Option<&'static str> {
         "install" => "usage: murmurs install [--addr HOST:PORT] [--family-name NAME] [--user]\n\
                       write the systemd unit (system-wide as root, user unit otherwise) and start it",
         "status" => "usage: murmurs status [--admin-sock PATH]\nlive overview of the running relay",
-        "list-devices" => "usage: murmurs list-devices [--admin-sock PATH]\nfamily device table",
-        "add-device" => "usage: murmurs add-device --name NAME [--admin-sock PATH]\nregister a device, print its id + one-shot token",
-        "revoke" => "usage: murmurs revoke --id DEVICE_ID [--admin-sock PATH]\nkick a device out of the family",
+        "devices" => "usage: murmurs devices [--admin-sock PATH]\nfamily device table",
+        "kick" => "usage: murmurs kick <name|id> [--admin-sock PATH]\nkick a device out of the family — members rotate the key after it",
         "bootstrap-code" => "usage: murmurs bootstrap-code [--admin-sock PATH]\nthe first-device code (only while the family is empty)",
         _ => return None,
     })
@@ -1318,24 +1322,15 @@ async fn handle_control(
             shared.register(device_id, name, token_hash_hex);
         }
         Control::RevokeDevice { device_id } => {
-            // Self-revoke only — a compromised device must not be able to
-            // kick others out of the family. Admin revokes go through the
-            // unix socket (`murmurs revoke`).
-            if device_id == from {
-                info!("{from} revoked itself");
-                shared.revoke(&device_id);
-            } else {
-                warn!("{from} tried to revoke {device_id} — self-revoke only");
-                let reply = Envelope::control(
-                    DeviceId::ZERO,
-                    Route::device(from),
-                    0,
-                    &Control::Error {
-                        reason: "can only revoke self".into(),
-                    },
-                )?;
-                shared.send_to(&from, &reply);
-            }
+            // Any member can revoke any member — the deliberate
+            // trust model: a family is people who already share all
+            // data with each other, and any-member kick matches what
+            // serverless families have always done (key rotation by
+            // whoever notices). The relay operator keeps the unix
+            // socket (`murmurs revoke`) as the override that works
+            // even when no member device can.
+            info!("{from} revoked {device_id}");
+            shared.revoke(&device_id);
         }
         Control::RenameDevice { device_id, name } => {
             if device_id == from {
@@ -1848,12 +1843,14 @@ mod tests {
         )
         .unwrap();
         send_env(&mut wa, &cross).await;
+        // Any member can kick any other — the family trust model: no
+        // error reply, the target is revoked on the spot.
         let reply = read_env(&mut wa, 1000).await;
-        assert!(matches!(
-            reply.control_payload().unwrap(),
-            Control::Error { reason } if reason == "can only revoke self"
-        ));
-        assert!(!shared.devices.lock().unwrap()[&b].revoked);
+        let _ = reply; // no Control::Error is sent on success
+        assert!(
+            shared.devices.lock().unwrap()[&b].revoked,
+            "a member's revoke of another member must take effect"
+        );
     }
 
 }
