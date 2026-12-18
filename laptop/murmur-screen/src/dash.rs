@@ -1,8 +1,6 @@
 //! The dash — the little window the island's status widget opens.
-//! Not a control panel: a mirror of the family's pulse with the two
-//! things you actually reach for — the phone screen and inviting a
-//! new device. Everything heavier stays in `murmurctl`, where a
-//! terminal is the right tool.
+//! Pure readout, no controls: the family's pulse at a glance. Anything
+//! you DO lives in murmurctl; this window is for looking.
 
 use eframe::egui;
 use serde_json::json;
@@ -10,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{gb, setup_style, unbounded};
@@ -48,26 +46,10 @@ fn ctl_roundtrip(req: serde_json::Value) -> Result<serde_json::Value, String> {
 #[derive(Clone, Default)]
 struct MemberRow {
     name: String,
+    kind: String,
     online: bool,
-    /// Right-aligned tail — "lan · 3ms", "mesh", "last seen 2h ago".
+    /// Right-aligned tail — "lan · 3ms", "mesh", "seen 2h ago".
     detail: String,
-}
-
-#[derive(Clone)]
-enum InvitePhase {
-    Idle,
-    /// Code on screen, beacon listening, nobody knocked yet.
-    Waiting {
-        short: String,
-        server: String,
-        session: String,
-    },
-    /// A device asked to join — accept/decline is the user's call.
-    Knock { name: String, session: String, sas: String },
-    /// Accepted — both sides now show the same six digits.
-    Verify { name: String, session: String, sas: String },
-    Done { name: String },
-    Failed { msg: String },
 }
 
 #[derive(Default, Clone)]
@@ -76,17 +58,10 @@ struct Snap {
     in_family: bool,
     family_name: String,
     family_kind: String,
-    self_name: String,
+    server: String,
     online: bool,
     rows: Vec<MemberRow>,
-    invite: Option<InvitePhase>,
-}
-
-enum Cmd {
-    StartInvite,
-    KnockAnswer(String, bool),   // session, accept?
-    SasAnswer(String, bool),     // session, match?
-    CancelInvite,
+    epoch: u64,
 }
 
 struct Shared {
@@ -139,8 +114,8 @@ fn rows_from_status(d: &serde_json::Value) -> Vec<MemberRow> {
     let heard = d["heard_ms"].as_object();
 
     let mut rows = vec![MemberRow {
-        name: format!("{} — this device", d["name"].as_str().unwrap_or("you")),
-
+        name: d["name"].as_str().unwrap_or("you").to_string(),
+        kind: "this device".into(),
         online: true,
         detail: String::new(),
     }];
@@ -160,7 +135,7 @@ fn rows_from_status(d: &serde_json::Value) -> Vec<MemberRow> {
         let detail = if !on {
             match heard_ts {
                 Some(ts) => format!("seen {}", ago(ts / 1000)),
-                None => "offline".into(),
+                None => "never heard".into(),
             }
         } else {
             let t = if direct {
@@ -175,7 +150,7 @@ fn rows_from_status(d: &serde_json::Value) -> Vec<MemberRow> {
         };
         rows.push(MemberRow {
             name: m["name"].as_str().unwrap_or(id).to_string(),
-
+            kind: m["kind"].as_str().unwrap_or("").to_string(),
             online: on,
             detail,
         });
@@ -185,139 +160,38 @@ fn rows_from_status(d: &serde_json::Value) -> Vec<MemberRow> {
 }
 
 /// The worker owns every socket round-trip; the ui never blocks on the
-/// daemon. Tick is fast while an invite is live, lazy otherwise.
-fn worker(shared: Arc<Shared>, cmd_rx: mpsc::Receiver<Cmd>, wake: egui::Context) {
-    let mut last_status = Instant::now() - Duration::from_secs(10);
-    let mut phase = InvitePhase::Idle;
-    let mut invite_since = Instant::now();
-    let mut terminal_since: Option<Instant> = None;
-
+/// daemon. Two seconds is fresh enough for presence and cheap enough
+/// to run forever.
+fn worker(shared: Arc<Shared>, wake: egui::Context) {
     while !shared.quit.load(Ordering::Relaxed) {
-        // ---- drain ui commands
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                Cmd::StartInvite => {
-                    match ctl_roundtrip(json!({"cmd": "invite"})) {
-                        Ok(d) => {
-                            phase = InvitePhase::Waiting {
-                                short: d["short"].as_str().unwrap_or_default().to_string(),
-                                server: d["server"].as_str().unwrap_or_default().to_string(),
-                                session: d["session"].as_str().unwrap_or_default().to_string(),
-                            };
-                            invite_since = Instant::now();
-                        }
-                        Err(e) => phase = InvitePhase::Failed { msg: e },
-                    }
-                }
-                Cmd::KnockAnswer(session, accept) => {
-                    if accept {
-                        if let InvitePhase::Knock { name, sas, .. } = &phase {
-                            match ctl_roundtrip(json!({"cmd": "pair_accept", "session": session})) {
-                                Ok(_) => {
-                                    phase = InvitePhase::Verify {
-                                        name: name.clone(),
-                                        session,
-                                        sas: sas.clone(),
-                                    }
-                                }
-                                Err(e) => phase = InvitePhase::Failed { msg: e },
-                            }
-                        }
-                    } else {
-                        // Decline shares nothing and leaves no trace —
-                        // same semantics as the cli walkthrough.
-                        phase = InvitePhase::Idle;
-                    }
-                }
-                Cmd::SasAnswer(session, matches) => {
-                    if matches {
-                        match ctl_roundtrip(json!({"cmd": "pair_confirm", "session": session})) {
-                            Ok(_) => {
-                                if let InvitePhase::Verify { name, .. } = &phase {
-                                    phase = InvitePhase::Done { name: name.clone() };
-                                } else {
-                                    phase = InvitePhase::Idle;
-                                }
-                            }
-                            Err(e) => phase = InvitePhase::Failed { msg: e },
-                        }
-                    } else {
-                        phase = InvitePhase::Failed {
-                            msg: "codes didn't match — nothing was shared".into(),
-                        };
-                    }
-                }
-                Cmd::CancelInvite => phase = InvitePhase::Idle,
+        let mut snap = shared.snap.lock().expect("poison");
+        match ctl_roundtrip(json!({"cmd": "status"})) {
+            Ok(d) => {
+                snap.daemon_up = true;
+                snap.family_kind = d["family_kind"].as_str().unwrap_or_default().to_string();
+                // Serverless families have no server url by design —
+                // the kind itself is the membership signal.
+                snap.in_family = !snap.family_kind.is_empty();
+                snap.family_name = d["family_name"].as_str().unwrap_or_default().to_string();
+                snap.server = d["server"].as_str().unwrap_or_default().to_string();
+                snap.online = d["online"].as_bool() == Some(true);
+                snap.epoch = d["key_epoch"].as_u64().unwrap_or(0);
+                snap.rows = rows_from_status(&d);
+            }
+            Err(_) => {
+                snap.daemon_up = false;
+                snap.in_family = false;
+                snap.rows.clear();
             }
         }
-
-        // Done/Failed are banners over the main view — they flash for
-        // a few seconds, then the machine resets to idle by itself.
-        if matches!(phase, InvitePhase::Done { .. } | InvitePhase::Failed { .. }) {
-            let t = terminal_since.get_or_insert_with(Instant::now);
-            if t.elapsed() > Duration::from_secs(8) {
-                phase = InvitePhase::Idle;
-                terminal_since = None;
-            }
-        } else {
-            terminal_since = None;
-        }
-
-        // ---- progress the invite state machine
-        if let InvitePhase::Waiting { session, .. } = &phase {
-            if invite_since.elapsed() > Duration::from_secs(600) {
-                phase = InvitePhase::Failed { msg: "the invite expired — start a fresh one".into() };
-            } else if let Ok(d) = ctl_roundtrip(json!({"cmd": "pair"})) {
-                let found = d["pending"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|x| x["session"].as_str() == Some(session.as_str()));
-                if let Some(x) = found {
-                    phase = InvitePhase::Knock {
-                        name: x["name"].as_str().unwrap_or("a device").to_string(),
-                        session: session.clone(),
-                        sas: x["sas"].as_str().unwrap_or("??????").to_string(),
-                    };
-                }
-            }
-        }
-
-        // ---- family snapshot
-        let invite_live = !matches!(phase, InvitePhase::Idle);
-        if last_status.elapsed() > Duration::from_secs(if invite_live { 1 } else { 2 }) {
-            last_status = Instant::now();
-            let mut snap = shared.snap.lock().expect("poison");
-            match ctl_roundtrip(json!({"cmd": "status"})) {
-                Ok(d) => {
-                    snap.daemon_up = true;
-                    snap.family_kind = d["family_kind"].as_str().unwrap_or_default().to_string();
-                    // Serverless families have no server url by design —
-                    // the kind itself is the membership signal.
-                    snap.in_family = !snap.family_kind.is_empty();
-                    snap.family_name = d["family_name"].as_str().unwrap_or_default().to_string();
-                    snap.self_name = d["name"].as_str().unwrap_or_default().to_string();
-                    snap.online = d["online"].as_bool() == Some(true);
-                    snap.rows = rows_from_status(&d);
-                }
-                Err(_) => {
-                    snap.daemon_up = false;
-                    snap.in_family = false;
-                    snap.rows.clear();
-                }
-            }
-            snap.invite = Some(phase.clone());
-            drop(snap);
-        } else {
-            shared.snap.lock().expect("poison").invite = Some(phase.clone());
-        }
+        drop(snap);
         wake.request_repaint();
-        std::thread::sleep(Duration::from_millis(if invite_live { 250 } else { 800 }));
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
-// ---- single instance: one dash per session, silently.
-
+/// Toggle semantics, same as the island's screen widget: a second
+/// click closes the open dash instead of stacking a twin or no-op'ing.
 fn instance_guard() -> bool {
     let path = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -326,43 +200,13 @@ fn instance_guard() -> bool {
     if let Ok(s) = std::fs::read_to_string(&path) {
         if let Ok(pid) = s.trim().parse::<u32>() {
             if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
                 return false;
             }
         }
     }
     let _ = std::fs::write(&path, format!("{}", std::process::id()));
     true
-}
-
-/// A running dash is NOT a viewer — the scan behind `murmurctl screen`'s
-/// toggle, and the dash's own screen button, must both tell them apart
-/// by argv. `--dash` in cmdline = a dashboard, never kill it as a viewer.
-fn viewer_pids() -> Vec<u32> {
-    let mut out = vec![];
-    if let Ok(proc) = std::fs::read_dir("/proc") {
-        for ent in proc.flatten() {
-            let pid_s = ent.file_name().to_string_lossy().to_string();
-            if !pid_s.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(exe) = std::fs::read_link(ent.path().join("exe")) else { continue };
-            if exe.file_name().is_none_or(|f| f != "murmur-screen") {
-                continue;
-            }
-            // --dash in argv means a dashboard, never a viewer — and
-            // own pid is never a target either way.
-            let cmdline = std::fs::read_to_string(ent.path().join("cmdline")).unwrap_or_default();
-            if cmdline.contains("--dash") {
-                continue;
-            }
-            if let Ok(pid) = pid_s.parse::<u32>() {
-                if pid != std::process::id() {
-                    out.push(pid);
-                }
-            }
-        }
-    }
-    out
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -373,7 +217,6 @@ pub fn run() -> anyhow::Result<()> {
         snap: Mutex::new(Snap::default()),
         quit: AtomicBool::new(false),
     });
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -381,7 +224,7 @@ pub fn run() -> anyhow::Result<()> {
             .with_app_id("murmur")
             .with_decorations(false)
             .with_resizable(false)
-            .with_inner_size([400.0, 430.0]),
+            .with_inner_size([560.0, 302.0]),
         ..Default::default()
     };
     let shared_c = shared.clone();
@@ -390,15 +233,10 @@ pub fn run() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             setup_style(&cc.egui_ctx);
-            // The worker thread starts with the first frame so it can
-            // hold a Context clone for repaint wakeups.
             let ctx = cc.egui_ctx.clone();
             let sh = shared_c.clone();
-            std::thread::spawn(move || worker(sh, cmd_rx, ctx));
-            Ok(Box::new(DashApp {
-                shared: shared_c,
-                cmd_tx,
-            }))
+            std::thread::spawn(move || worker(sh, ctx));
+            Ok(Box::new(DashApp { shared: shared_c }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))?;
@@ -407,44 +245,6 @@ pub fn run() -> anyhow::Result<()> {
 
 struct DashApp {
     shared: Arc<Shared>,
-    cmd_tx: mpsc::Sender<Cmd>,
-}
-
-impl DashApp {
-    fn tx(&mut self) -> mpsc::Sender<Cmd> {
-        self.cmd_tx.clone()
-    }
-}
-
-fn dot(ui: &mut egui::Ui, online: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    ui.painter().circle_filled(
-        rect.center(),
-        4.0,
-        if online { gb::GREEN } else { gb::GRAY },
-    );
-}
-
-/// One accent-button style for both actions — yellow is the murmur
-/// action color everywhere the product speaks.
-fn action_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        egui::RichText::new(text.to_string())
-            .font(unbounded(12.0))
-            .color(gb::BG0H),
-    )
-    .fill(gb::YELLOW)
-    .corner_radius(egui::CornerRadius::same(10))
-}
-
-fn ghost_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        egui::RichText::new(text.to_string())
-            .font(unbounded(12.0))
-            .color(gb::FG1),
-    )
-    .fill(gb::BG1)
-    .corner_radius(egui::CornerRadius::same(10))
 }
 
 impl eframe::App for DashApp {
@@ -456,10 +256,10 @@ impl eframe::App for DashApp {
         let snap = self.shared.snap.lock().expect("poison").clone();
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(gb::BG0H).inner_margin(egui::Margin::same(26)))
+            .frame(egui::Frame::new().fill(gb::BG0H).inner_margin(egui::Margin::same(30)))
             .show(ctx, |ui| {
-                // Drag anywhere that isn't a widget — the window is
-                // undecorated, so the background IS the titlebar.
+                // Drag anywhere — the window is undecorated, so the
+                // background IS the titlebar.
                 let drag = ui.interact(
                     ui.max_rect(),
                     ui.id().with("drag"),
@@ -472,8 +272,8 @@ impl eframe::App for DashApp {
                 // close × — top right, quiet until hovered
                 let close = ui.allocate_rect(
                     egui::Rect::from_min_size(
-                        ui.max_rect().right_top() - egui::vec2(6.0, -2.0),
-                        egui::vec2(18.0, 18.0),
+                        ui.max_rect().right_top() - egui::vec2(4.0, -2.0),
+                        egui::vec2(20.0, 20.0),
                     ),
                     egui::Sense::click(),
                 );
@@ -481,307 +281,165 @@ impl eframe::App for DashApp {
                     close.rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "×",
-                    egui::FontId::proportional(16.0),
+                    egui::FontId::proportional(17.0),
                     if close.hovered() { gb::FG1 } else { gb::GRAY },
                 );
                 if close.clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
-                ui.label(
-                    egui::RichText::new("murmur")
-                        .font(unbounded(30.0))
-                        .color(gb::FG1),
-                );
-
-                let subline = if !snap.daemon_up {
-                    "daemon is offline".to_string()
-                } else if !snap.in_family {
-                    "no family yet".to_string()
-                } else {
-                    let fam = if snap.family_name.is_empty() {
-                        "your family".to_string()
-                    } else {
-                        snap.family_name.clone()
-                    };
-                    let kind = match snap.family_kind.as_str() {
-                        "serverless" => "lan only",
-                        _ => "relay",
-                    };
-                    format!("{fam} · {kind}")
-                };
-                ui.label(egui::RichText::new(subline).size(12.0).color(
-                    if snap.daemon_up { gb::GRAY } else { gb::YELLOW },
-                ));
-                ui.add_space(18.0);
+                // header row: wordmark left, subline right beside it —
+                // the wide format reads as a banner, not a form.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(
+                        egui::RichText::new("murmur")
+                            .font(unbounded(30.0))
+                            .color(gb::FG1),
+                    );
+                    ui.label(
+                        egui::RichText::new(".")
+                            .font(unbounded(30.0))
+                            .color(gb::YELLOW),
+                    );
+                    ui.add_space(18.0);
+                    // baseline-aligned beside the wordmark
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.add_space(9.0);
+                        let subline = if !snap.daemon_up {
+                            ("daemon is offline".to_string(), gb::YELLOW)
+                        } else if !snap.in_family {
+                            ("no family yet".to_string(), gb::YELLOW)
+                        } else {
+                            let fam = if snap.family_name.is_empty() {
+                                "your family".to_string()
+                            } else {
+                                snap.family_name.clone()
+                            };
+                            let kind = match snap.family_kind.as_str() {
+                                "serverless" => "lan only",
+                                _ => "relay",
+                            };
+                            if snap.online {
+                                (format!("{fam} · {kind}"), gb::GRAY)
+                            } else {
+                                (format!("{fam} · {kind} · offline"), gb::YELLOW)
+                            }
+                        };
+                        ui.label(egui::RichText::new(subline.0).size(14.0).color(subline.1));
+                    });
+                });
+                ui.add_space(22.0);
 
                 if !snap.daemon_up {
-                    offline_body(ui);
+                    ui.add_space(26.0);
+                    ui.label(
+                        egui::RichText::new("the daemon isn't answering")
+                            .font(unbounded(16.0))
+                            .color(gb::FG1),
+                    );
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new("systemctl --user start murmurd — this window follows on its own")
+                            .size(13.5)
+                            .color(gb::GRAY),
+                    );
                 } else if !snap.in_family {
-                    no_family_body(ui);
+                    ui.add_space(26.0);
+                    ui.label(
+                        egui::RichText::new("this laptop is in no family")
+                            .font(unbounded(16.0))
+                            .color(gb::FG1),
+                    );
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new("murmurctl join <code> — join with an invite   ·   murmurctl found — start a new lan family")
+                            .size(13.5)
+                            .color(gb::GRAY),
+                    );
                 } else {
-                    match snap.invite.clone().unwrap_or(InvitePhase::Idle) {
-                        InvitePhase::Idle | InvitePhase::Done { .. } | InvitePhase::Failed { .. } => {
-                            // Done/Failed flash as a transient banner on
-                            // top of the main view — simplest read.
-                            main_body(ui, &snap, self);
-                            if let Some(phase) = &snap.invite {
-                                match phase {
-                                    InvitePhase::Done { name } => {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new(format!("{name} joined the family"))
-                                                .size(12.0)
-                                                .color(gb::GREEN),
-                                        );
-                                    }
-                                    InvitePhase::Failed { msg } => {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new(msg).size(12.0).color(gb::YELLOW),
-                                        );
-                                    }
-                                    _ => {}
+                    // members — wide rows: dot, name, kind, then the
+                    // live detail flush right. Nothing clips, nothing
+                    // wraps; over-long names truncate with an ellipsis.
+                    egui::Frame::new()
+                        .fill(gb::BG0)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(20, 14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (i, row) in snap.rows.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(12.0);
                                 }
+                                ui.horizontal(|ui| {
+                                    let (drect, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        drect.center(),
+                                        4.5,
+                                        if row.online { gb::GREEN } else { gb::BG2 },
+                                    );
+                                    ui.add_space(4.0);
+                                    let color = if row.online { gb::FG1 } else { gb::GRAY };
+                                    ui.label(
+                                        egui::RichText::new(&row.name).size(15.0).color(color),
+                                    );
+                                    if !row.kind.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(&row.kind)
+                                                .size(11.5)
+                                                .color(gb::GRAY),
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&row.detail)
+                                                    .size(13.0)
+                                                    .color(gb::GRAY),
+                                            );
+                                        },
+                                    );
+                                });
                             }
-                        }
-                        phase => invite_body(ui, &phase, self),
-                    }
+                            if snap.rows.len() <= 1 {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("nobody else yet — murmurctl invite in a terminal adds a device")
+                                        .size(12.5)
+                                        .color(gb::GRAY),
+                                );
+                            }
+                        });
                 }
 
-                // footer — pinned low, quiet
+                // footer — pinned low, quiet but readable
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .size(10.0)
-                                .color(gb::BG2),
+                                .size(11.0)
+                                .color(gb::GRAY),
                         );
+                        if snap.daemon_up && snap.in_family && snap.epoch > 0 {
+                            ui.label(
+                                egui::RichText::new(format!("· key epoch {}", snap.epoch))
+                                    .size(11.0)
+                                    .color(gb::GRAY),
+                            );
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new("esc closes")
-                                    .size(10.0)
-                                    .color(gb::BG2),
+                                    .size(11.0)
+                                    .color(gb::GRAY),
                             );
                         });
                     });
                 });
             });
-    }
-}
-
-fn offline_body(ui: &mut egui::Ui) {
-    ui.add_space(30.0);
-    ui.label(
-        egui::RichText::new("the daemon isn't answering")
-            .font(unbounded(15.0))
-            .color(gb::FG1),
-    );
-    ui.add_space(14.0);
-    ui.label(
-        egui::RichText::new("start it in a terminal:\nsystemctl --user start murmurd\n\nthis window follows on its own")
-            .size(12.0)
-            .color(gb::GRAY),
-    );
-}
-
-fn no_family_body(ui: &mut egui::Ui) {
-    ui.add_space(30.0);
-    ui.label(
-        egui::RichText::new("this laptop is in no family")
-            .font(unbounded(15.0))
-            .color(gb::FG1),
-    );
-    ui.add_space(14.0);
-    ui.label(
-        egui::RichText::new(
-            "in a terminal:\n  murmurctl join <code>   join with an invite\n  murmurctl found         start a new lan family",
-        )
-        .size(12.0)
-        .color(gb::GRAY),
-    );
-}
-
-fn main_body(ui: &mut egui::Ui, snap: &Snap, app: &mut DashApp) {
-    // members panel — a quiet card, rows aligned like the cli table
-    ui.label(
-        egui::RichText::new(if snap.online { "family" } else { "family — you're offline" })
-            .size(11.0)
-            .color(gb::GRAY),
-    );
-    ui.add_space(6.0);
-    egui::Frame::new()
-        .fill(gb::BG0)
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            for (i, row) in snap.rows.iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(7.0);
-                }
-                ui.horizontal(|ui| {
-                    dot(ui, row.online);
-                    ui.add_space(2.0);
-                    let color = if row.online { gb::FG1 } else { gb::GRAY };
-                    ui.label(egui::RichText::new(&row.name).size(13.0).color(color));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(&row.detail).size(11.0).color(gb::GRAY));
-                    });
-                });
-            }
-            if snap.rows.len() <= 1 {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("nobody else yet — invite a device below")
-                        .size(11.0)
-                        .color(gb::GRAY),
-                );
-            }
-        });
-    ui.add_space(18.0);
-
-    // quick actions — the two things this window exists for
-    ui.spacing_mut().button_padding = egui::vec2(0.0, 11.0);
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - 10.0) / 2.0;
-        let screen = ui.add_sized([w, 42.0], action_button("screen"));
-        ui.add_space(10.0);
-        let invite = ui.add_sized([w, 42.0], action_button("invite"));
-        if screen.clicked() {
-            // Same toggle as the island widget: an open viewer closes,
-            // a closed one opens. Dash processes are excluded by argv.
-            let pids = viewer_pids();
-            if pids.is_empty() {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
-                }
-            } else {
-                for pid in pids {
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-                }
-            }
-        }
-        if invite.clicked() {
-            let _ = app.tx().send(Cmd::StartInvite);
-        }
-    });
-}
-
-fn invite_body(ui: &mut egui::Ui, phase: &InvitePhase, app: &mut DashApp) {
-    ui.add_space(8.0);
-    match phase {
-        InvitePhase::Waiting { short, server, .. } => {
-            ui.label(
-                egui::RichText::new("invite a device")
-                    .font(unbounded(15.0))
-                    .color(gb::FG1),
-            );
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(short)
-                        .font(unbounded(26.0))
-                        .color(gb::YELLOW),
-                );
-                ui.add_space(6.0);
-                let copy = ui.add(ghost_button("copy"));
-                if copy.clicked() {
-                    // The family clipboard is synced — copying here
-                    // already types it on the phone. Still copy the full
-                    // string: a laptop join wants more than the short.
-                    let text = if server.starts_with("ws") {
-                        format!("{short} --server {server}")
-                    } else {
-                        short.clone()
-                    };
-                    ui.ctx().copy_text(text);
-                }
-            });
-            ui.add_space(10.0);
-            let hint = if server.starts_with("ws") {
-                format!("phone: open murmur, enter the code\nlaptop: murmurctl join {short} --server {server}")
-            } else {
-                format!("lan only — expires in 10 minutes\nphone: open murmur, scan or type the code\nlaptop: murmurctl join {short}")
-            };
-            ui.label(egui::RichText::new(hint).size(11.5).color(gb::GRAY));
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(16.0).color(gb::GRAY));
-                ui.label(
-                    egui::RichText::new("waiting for the device…")
-                        .size(12.0)
-                        .color(gb::GRAY),
-                );
-            });
-            ui.add_space(14.0);
-            if ui.add(ghost_button("cancel")).clicked() {
-                let _ = app.tx().send(Cmd::CancelInvite);
-            }
-        }
-        InvitePhase::Knock { name, session, .. } => {
-            ui.label(
-                egui::RichText::new("someone's at the door")
-                    .font(unbounded(15.0))
-                    .color(gb::FG1),
-            );
-            ui.add_space(16.0);
-            ui.label(
-                egui::RichText::new(format!("{name} wants to join the family"))
-                    .size(13.0)
-                    .color(gb::FG1),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("only accept knocks you started — a stray\nrequest is a stranger typing a lucky code")
-                    .size(11.5)
-                    .color(gb::GRAY),
-            );
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                if ui.add(action_button("accept")).clicked() {
-                    let _ = app.tx().send(Cmd::KnockAnswer(session.clone(), true));
-                }
-                ui.add_space(10.0);
-                if ui.add(ghost_button("decline")).clicked() {
-                    let _ = app.tx().send(Cmd::KnockAnswer(session.clone(), false));
-                }
-            });
-        }
-        InvitePhase::Verify { name, session, sas } => {
-            ui.label(
-                egui::RichText::new("check the digits")
-                    .font(unbounded(15.0))
-                    .color(gb::FG1),
-            );
-            ui.add_space(16.0);
-            let pretty = if sas.len() >= 6 {
-                format!("{} {}", &sas[..3], &sas[3..6])
-            } else {
-                sas.clone()
-            };
-            ui.label(
-                egui::RichText::new(pretty)
-                    .font(unbounded(30.0))
-                    .color(gb::YELLOW),
-            );
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(format!("{name} shows six digits now —\nthey must be the same"))
-                    .size(12.0)
-                    .color(gb::GRAY),
-            );
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                if ui.add(action_button("they match")).clicked() {
-                    let _ = app.tx().send(Cmd::SasAnswer(session.clone(), true));
-                }
-                ui.add_space(10.0);
-                if ui.add(ghost_button("don't match")).clicked() {
-                    let _ = app.tx().send(Cmd::SasAnswer(session.clone(), false));
-                }
-            });
-        }
-        InvitePhase::Done { .. } | InvitePhase::Failed { .. } | InvitePhase::Idle => unreachable!(),
     }
 }

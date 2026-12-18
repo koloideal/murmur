@@ -24,14 +24,12 @@ below.
 
 ## The dash — `murmur-screen --dash`
 
-The same binary carries a second window: a small floating card with the
-family's pulse and the two actions you reach for — **screen** (the
-mirror viewer, toggle semantics) and **invite** (a full in-window
-pairing walkthrough: code, the knock, the six-digit check). The island's
-status widget opens it on click; it is single-instance, closes on Esc,
-drags by its own background, and floats centered under the `^murmur$`
-windowrules the island install merges. Everything heavier stays in
-`murmurctl` — the dash is not a control panel.
+The same binary carries a second window: a wide floating readout of the
+family's pulse — who is online, on which transport, when last heard.
+Pure information, no controls: anything you *do* lives in `murmurctl`,
+this window is for looking. The island's status widget toggles it on
+click; it closes on Esc, drags by its own background, and floats
+centered under the `^murmur$` windowrules the island install merges.
 
 ## Using it
 
