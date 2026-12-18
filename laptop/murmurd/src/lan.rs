@@ -385,6 +385,16 @@ pub(crate) fn peer_dial_permitted(
     true
 }
 
+/// Per-candidate backoff: the base cadence doubles on each consecutive
+/// unanswered dial, capped — a sleeping phone or a dead DHCP
+/// reassignment must not be hammered at full rate for hours, but a
+/// fresh link loss always starts at the fast cadence again (the fail
+/// counter resets the moment the peer is linked).
+pub(crate) fn dial_interval(fails: u32) -> std::time::Duration {
+    let shift = fails.min(4);
+    DIAL_EVERY * (1u32 << shift)
+}
+
 /// One dialer for both discovery paths — UDP beacons and relay-delivered
 /// `LanBeacon`s end up here. A request is skipped when the peer is
 /// already linked or its address isn't in any local subnet (a relay
@@ -405,8 +415,18 @@ async fn dial_loop(
         (Option<murmur_proto::DeviceId>, SocketAddr),
         std::time::Instant,
     > = std::collections::HashMap::new();
+    // Consecutive unanswered dials per candidate — backs the interval
+    // off exponentially. Reset for the whole peer the moment any link
+    // to it validates: recovery must be fast, only corpses are patient.
+    let mut dial_fails: std::collections::HashMap<
+        (Option<murmur_proto::DeviceId>, SocketAddr),
+        u32,
+    > = std::collections::HashMap::new();
     while let Some(hint) = rx.recv().await {
         if let Some(peer) = hint.peer {
+            if shared.lan_peers().contains(&peer) {
+                dial_fails.retain(|(p, _), _| *p != Some(peer));
+            }
             let key = (hint.peer, SocketAddr::new(hint.addr, hint.port));
             let now = std::time::Instant::now();
             if !peer_dial_permitted(
@@ -420,7 +440,18 @@ async fn dial_loop(
             ) {
                 continue;
             }
+            // Exponential patience on top of the base rate limit: once
+            // this candidate has gone unanswered a few times, it cools
+            // toward minutes instead of staying on the 10s cadence.
+            let fails = dial_fails.get(&key).copied().unwrap_or(0);
+            if last_dial
+                .get(&key)
+                .is_some_and(|t| now - *t < dial_interval(fails))
+            {
+                continue;
+            }
             last_dial.insert(key, now);
+            *dial_fails.entry(key).or_insert(0) += 1;
         }
         let addr = SocketAddr::new(hint.addr, hint.port);
         // Each connect runs in its own task with a hard timeout: a dead
@@ -535,7 +566,7 @@ const VERIFY_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 /// answers it (plus the immediate first ping), so nobody deadlocks —
 /// and gets a verify timer: no openable frame within [VERIFY_AFTER]
 /// means the far end is not family, and the socket is a dead end.
-fn spawn_link(
+pub(crate) fn spawn_link(
     shared: &Arc<Shared>,
     hub: &Arc<Hub>,
     s: TcpStream,
@@ -594,7 +625,15 @@ fn spawn_link(
     // Keepalives jump the data queue — a pong that waits behind a
     // media burst measures queue depth, not link latency.
     let (tx_hi, rx_hi) = mpsc::unbounded_channel::<Envelope>();
-    tokio::spawn(link_writer(shared.clone(), w, rx, rx_hi, tx.clone(), dir));
+    tokio::spawn(link_writer(
+        shared.clone(),
+        w,
+        rx,
+        rx_hi,
+        tx.clone(),
+        dir,
+        killer.clone(),
+    ));
     tokio::spawn(link_reader(
         shared.clone(),
         hub.clone(),
@@ -649,6 +688,7 @@ async fn link_writer(
     mut rx_hi: mpsc::UnboundedReceiver<Envelope>,
     tx: mpsc::UnboundedSender<Envelope>,
     dir: LinkDir,
+    killer: std::sync::Arc<std::net::TcpStream>,
 ) {
     loop {
         // biased: keepalives are always drained before queued data.
@@ -665,6 +705,11 @@ async fn link_writer(
             break;
         }
     }
+    // A dead writer must take the socket with it — the OwnedWriteHalf
+    // alone keeps the connection half-open forever: the reader would
+    // sit in CLOSE_WAIT chewing an idle timeout that never comes, and
+    // the ping loop would keep pacing a corpse.
+    let _ = killer.shutdown(std::net::Shutdown::Both);
     shared.lan_clear(&tx);
 }
 
@@ -871,5 +916,11 @@ pub(crate) async fn link_reader(
             }
         }
     }
+    // Whatever killed this reader — EOF, idle, a hostile frame — the
+    // link is over as a whole: the writer must not keep pumping into
+    // a half-closed socket and the ping loop must not pace a corpse.
+    // Harmless when the socket is already down (tie-break loser reap,
+    // replacement kill) — shutdown is idempotent for our purposes.
+    let _ = killer.shutdown(std::net::Shutdown::Both);
     shared.lan_clear(&tx);
 }

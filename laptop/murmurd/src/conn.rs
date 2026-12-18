@@ -30,9 +30,16 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let mut backoff = Duration::from_secs(1);
     loop {
+        let dial_at = std::time::Instant::now();
         match connect_once(&shared, &hub, &mut out_rx, &mut lo_rx).await {
             Ok(()) => info!("connection closed cleanly"),
             Err(e) => warn!("connection lost: {e:#}"),
+        }
+        // A connection that lived past the auth + warmup clearly
+        // reached a healthy relay — its death is a network event, not
+        // a reason to stay slow. Only flapping sockets earn backoff.
+        if dial_at.elapsed() > Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
         }
         shared.online.store(false, std::sync::atomic::Ordering::Relaxed);
         shared.note_presence_offline();
@@ -92,6 +99,14 @@ async fn connect_once(
     shared.announce_identity();
     let _ = shared.send_control(&Control::ListDevices);
 
+    // The relay's writer pings every 25s — inbound silence past 75s is
+    // never a quiet family, it's a zombie socket (NAT state dropped
+    // without RST). tungstenite surfaces Ping/Pong frames on the read
+    // stream, so every keepalive refreshes this clock.
+    let mut last_in = std::time::Instant::now();
+    let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+    watchdog.tick().await; // first tick is immediate — skip it
+
     loop {
         tokio::select! {
             // Commands/control always beat queued state — biased select
@@ -115,8 +130,14 @@ async fn connect_once(
                     sink.send(Ws::Text(e.to_json().into())).await?;
                 }
             }
+            _ = watchdog.tick() => {
+                if last_in.elapsed() > Duration::from_secs(75) {
+                    anyhow::bail!("relay silent 75s — zombie socket, redialing");
+                }
+            }
             // Inbound: WS → decrypt → feature hub.
             msg = source.next() => {
+                last_in = std::time::Instant::now();
                 let Some(msg) = msg else { return Ok(()) };
                 let Ws::Text(t) = msg? else { continue };
                 let env = match murmur_proto::Envelope::from_json(&t) {

@@ -1185,17 +1185,43 @@ async fn handle_conn(stream: TcpStream, shared: Arc<Shared>) -> anyhow::Result<(
     });
 
     // Reader: route by `to`; exits on close signal (revocation) or EOF.
+    // Zombie eviction: our writer pings every 25s and tungstenite
+    // surfaces the client's pongs here, so a healthy conn never sits
+    // silent past 90s. One that does is a dead network path the TCP
+    // stack will take quarter of an hour to notice — frames routed to
+    // it blackhole the whole time, and presence lies. Phones come back
+    // by redialing, not by us waiting.
+    enum ConnEv {
+        Closed,
+        Eof,
+        Msg(Result<Ws, tokio_tungstenite::tungstenite::Error>),
+    }
     let read_res = async {
         loop {
-            let msg = tokio::select! {
-                _ = close_rx.recv() => {
+            let ev = match tokio::time::timeout(std::time::Duration::from_secs(90), async {
+                tokio::select! {
+                    _ = close_rx.recv() => ConnEv::Closed,
+                    msg = source.next() => match msg {
+                        Some(m) => ConnEv::Msg(m),
+                        None => ConnEv::Eof,
+                    },
+                }
+            })
+            .await
+            {
+                Ok(ev) => ev,
+                Err(_) => {
+                    warn!("{device_id}: silent 90s — zombie conn evicted");
+                    break;
+                }
+            };
+            let msg = match ev {
+                ConnEv::Closed => {
                     info!("{device_id}: conn closed by server");
                     break;
                 }
-                msg = source.next() => {
-                    let Some(msg) = msg else { break };
-                    msg
-                }
+                ConnEv::Eof => break,
+                ConnEv::Msg(m) => m,
             };
             if let Ok(Ws::Pong(_)) = &msg {
                 let mut slot = rtt.lock().unwrap();

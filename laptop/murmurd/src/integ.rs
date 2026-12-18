@@ -432,6 +432,56 @@ mod tests {
     }
 
     #[test]
+    fn link_death_tears_down_whole_socket() {
+        // Regression: a dying link used to leak its writer + ping
+        // tasks — the reader exited on EOF but nothing shut the socket
+        // down, so the writer kept pumping into a half-closed pipe for
+        // minutes (task leak + phantom traffic). The observable seam:
+        // after the peer half-closes, OUR teardown must close the
+        // connection fully — the peer's read side reaches EOF fast.
+        use crate::lan::{LinkDir, Transport};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        with_env(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let family = FamilyKey::random();
+                let (n, _o, _l, _dial) = node(0x10, &family);
+                let hub = std::sync::Arc::new(crate::feature::Hub::new());
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let (server, _) = listener.accept().await.unwrap();
+                crate::lan::spawn_link(&n, &hub, server, Transport::Lan, LinkDir::Inbound);
+
+                // The peer half-closes: writes done, still reading.
+                // Our reader hits EOF within moments — and with the
+                // fix, the WHOLE socket goes down with it.
+                client.shutdown().await.unwrap();
+
+                let mut buf = [0u8; 4096];
+                // Drain whatever the link's greeting/beacon wrote, then
+                // EOF must arrive fast — pre-fix the writer half stayed
+                // open indefinitely, so this read outlived the test.
+                let eof = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        match client.read(&mut buf).await {
+                            Ok(0) => return true,        // EOF — socket fully closed
+                            Ok(_) => continue,           // greeting bytes, keep draining
+                            Err(_) => return true,       // reset counts as teardown too
+                        }
+                    }
+                })
+                .await;
+                assert!(eof.unwrap_or(false), "link teardown must close the whole socket");
+            });
+        });
+    }
+
+    #[test]
     fn forwarded_beacon_lands_as_dial_candidate() {
         use crate::lan::{LinkDir, Transport};
         use murmur_proto::DeviceKind;
