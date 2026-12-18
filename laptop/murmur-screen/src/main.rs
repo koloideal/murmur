@@ -18,6 +18,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod dash;
+
 #[derive(Clone, Copy, Default)]
 struct Geometry {
     display_w: u32,
@@ -48,6 +50,7 @@ mod gb {
     pub const FG4: Color32 = Color32::from_rgb(0xA8, 0x99, 0x84);
     pub const GRAY: Color32 = Color32::from_rgb(0x92, 0x83, 0x74);
     pub const YELLOW: Color32 = Color32::from_rgb(0xFA, 0xBD, 0x2F);
+    pub const GREEN: Color32 = Color32::from_rgb(0xB8, 0xBB, 0x26);
 }
 
 fn unbounded(size: f32) -> egui::FontId {
@@ -150,9 +153,12 @@ fn main() -> anyhow::Result<()> {
     // install-client.sh sanity-checks every binary with `--help`.
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
+            "--dash" | "dash" => return dash::run(),
             "--help" | "-h" => {
                 println!(
-                    "murmur-screen {}\n\nviewer for the phone's mirrored screen. start mirroring\non the phone (screen card → start), then run this. clicks are taps,\ndrags are swipes, the text bar writes whole strings into focused fields.\n\nusage: murmur-screen",
+                    "murmur-screen {}\n\nviewer for the phone's mirrored screen. start mirroring\non the phone (screen card → start), then run this. clicks are taps,\ndrags are swipes, the text bar writes whole strings into focused fields.\n\nusage: murmur-screen [--dash]
+
+  --dash   the island click window: family pulse, screen + invite actions",
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(());

@@ -7,7 +7,7 @@
 #   ... | sh -s -- --serverless --name my-laptop
 # all flags: ... | sh -s -- --help
 #
-# Downloads murmurd + murmurctl from the latest release into ~/.local/bin,
+# Downloads murmurd + murmurctl + murmur-screen from the newest release into ~/.local/bin,
 # offers to put it on PATH, registers the systemd user unit, then offers
 # to pair with your relay right away (Enter skips — pair manually later).
 #
@@ -352,15 +352,6 @@ case ":$PATH:" in
         fi ;;
 esac
 
-# ---- systemd user unit (starts with the graphical session)
-step "systemd user unit"
-if _out=$("$BIN/murmurd" install 2>&1); then
-    ok "murmurd.service — starts with your session"
-else
-    warn "unit install failed: $(printf '%s' "$_out" | tail -1)"
-    warn "retry inside your graphical session: murmurd install — or run it bare: murmurd run"
-fi
-
 # ---- firewall: LAN discovery, links and pairing all need inbound —
 # 17893/udp beacons, 17894/tcp links, 17895/tcp serverless pairing.
 FW=""
@@ -396,9 +387,11 @@ if [ -n "$FW" ]; then
     fi
 fi
 
-# ---- waybar island + player popup (optional, hyprland desktops)
-# murmurt embeds every island asset — scripts, fonts, snippets — and
-# marker-merges the waybar/hyprland configs itself. One binary install.
+# ---- waybar island + player popup (optional, hyprland desktops).
+# Offered AFTER pairing — it's garnish, not the point. murmurt embeds
+# every island asset — scripts, fonts, snippets — and marker-merges the
+# waybar/hyprland configs itself. One binary install.
+offer_island() {
 if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
     # tty-guarded: an unattended run must not touch waybar/hyprland configs
     if have_tty && askyn y "install the waybar island + player popup? (hyprland integration)"; then
@@ -411,7 +404,7 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
             else
                 warn "$SRC/murmurt not found — skipping island"
             fi
-        elif dl_cached "https://github.com/$REPO/releases/latest/download/murmurt-$TARGET" "$BIN/murmurt"; then
+        elif dl_cached "$(release_url "murmurt-$TARGET")" "$BIN/murmurt"; then
             if runs_here murmurt; then _murt=yes; else warn "skipping island"; fi
         else
             # murmurt is optional — a missing/404 release asset must not kill
@@ -484,17 +477,19 @@ if command -v waybar >/dev/null 2>&1 || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" 
         fi
     fi
 fi
+}
 
 # ---- after a successful pair/init: daemon up + framed success + phone hint
 # $1 = box title (default "you're in the family")
 post_pair() {
-    step "starting murmurd"
-    if systemctl --user start murmurd 2>/dev/null; then
+    # join/found already installed + started the daemon — this is a
+    # liveness readout, not another start attempt.
+    if systemctl --user is-active --quiet murmurd 2>/dev/null; then
         ok "murmurd is running"
     else
-        warn "couldn't start it here — run inside your graphical session:"
-        printf '      systemctl --user start murmurd\n'
+        warn "daemon isn't active — inside your graphical session: systemctl --user start murmurd"
     fi
+    offer_island
 
     # family name — murmurctl devices prints "family · X" once the
     # daemon is up and registered; the socket takes a beat

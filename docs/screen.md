@@ -22,6 +22,17 @@ You can write
 your own viewer in an afternoon — the local protocol is documented
 below.
 
+## The dash — `murmur-screen --dash`
+
+The same binary carries a second window: a small floating card with the
+family's pulse and the two actions you reach for — **screen** (the
+mirror viewer, toggle semantics) and **invite** (a full in-window
+pairing walkthrough: code, the knock, the six-digit check). The island's
+status widget opens it on click; it is single-instance, closes on Esc,
+drags by its own background, and floats centered under the `^murmur$`
+windowrules the island install merges. Everything heavier stays in
+`murmurctl` — the dash is not a control panel.
+
 ## Using it
 
 One-time setup, optional (mirroring works without it — this is the

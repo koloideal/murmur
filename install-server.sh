@@ -25,7 +25,7 @@ usage: install-server.sh [--domain D] [--addr HOST:PORT] [--email E] [--family-n
   --addr HOST:PORT   relay listen address (default 127.0.0.1:8770 behind a proxy,
                      0.0.0.0:8770 otherwise)
   --email E          Let's Encrypt account email
-  --family-name N    family name shown in status / list-devices
+  --family-name N    family name shown in status / devices
   --no-proxy         don't configure nginx/caddy
   --no-firewall      don't touch ufw/firewalld
   --yes, -y          take every default, ask nothing
@@ -268,7 +268,7 @@ case "$PROXY" in
 esac
 
 if [ -z "$FAMILY" ]; then
-    FAMILY=$(ask "" "" "family name — shown in list-devices/status (optional)")
+    FAMILY=$(ask "" "" "family name — shown in status/devices (optional)")
 fi
 
 # flag-supplied values are validated too (interactive answers already are)

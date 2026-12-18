@@ -9,7 +9,7 @@
 "custom/murmur-status": {
     "exec": "$HOME/.local/bin/murmur-island.py status-live",
     "return-type": "json",
-    "on-click": "kitty --hold $HOME/.local/bin/murmurctl status",
+    "on-click": "$HOME/.local/bin/murmur-screen --dash",
     "on-click-right": "$HOME/.local/bin/murmurctl screen"
 },
 "custom/murmur-clip": {

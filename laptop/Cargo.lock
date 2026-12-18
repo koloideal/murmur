@@ -2168,11 +2168,12 @@ dependencies = [
 
 [[package]]
 name = "murmur-screen"
-version = "0.5.6"
+version = "1.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "base64",
  "eframe",
+ "libc",
  "murmur-proto",
  "openh264",
  "serde",
@@ -2181,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "murmur-state"
-version = "0.5.6"
+version = "1.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -2199,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "murmurctl"
-version = "0.5.6"
+version = "1.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2213,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "murmurd"
-version = "0.5.6"
+version = "1.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -2241,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "murmurt"
-version = "0.5.6"
+version = "1.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "atspi 0.30.0",

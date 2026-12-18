@@ -1258,6 +1258,13 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     }
                     if let Ok(exe) = std::fs::read_link(ent.path().join("exe")) {
                         if exe.file_name().is_some_and(|f| f == "murmur-screen") {
+                            // A dashboard is not a viewer: killing it on a
+                            // screen toggle would close the wrong window.
+                            let cmdline = std::fs::read_to_string(ent.path().join("cmdline"))
+                                .unwrap_or_default();
+                            if cmdline.contains("--dash") {
+                                continue;
+                            }
                             if let Ok(pid) = pid.parse::<u32>() {
                                 viewers.push(pid);
                             }
