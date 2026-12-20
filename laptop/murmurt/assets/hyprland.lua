@@ -7,6 +7,16 @@ hl.window_rule({
     center = true,
 })
 
+-- The dash — the island click window — floats centered like the mirror.
+-- Matched by class, not title: the player popup shares the "murmur"
+-- title, but its class is murmur.player and it positions itself.
+hl.window_rule({
+    name  = "murmur-dash",
+    match = { class = "^(murmur)$" },
+    float = true,
+    center = true,
+})
+
 -- The popup floats above the bar; no compositor border or shadow —
 -- the window draws its own rounded styling, and a compositor border
 -- would flash for a frame while the window is moved into place.
